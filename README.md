@@ -61,8 +61,7 @@ so the guard works on the widely-installed 0.1.2-rc.1 as well as current master
 - a call that is **only** `reasoning-delta`, and at least `minReasoningChars`
   long, counts toward `maxThinkingSteps`.
 
-When the threshold is crossed (or the reasoning text shows an unambiguous
-low-entropy repetition, i.e. `repeatRatio`), it escalates:
+When the threshold is crossed, it escalates:
 
 1. `escalate: 'warn'` → `agent.inject(...)` a notice into the next pre-step;
 2. `escalate: 'steer'` (default) → `agent.steer(...)` a "stop deliberating and act"
@@ -80,6 +79,53 @@ steer and cancel are sufficient to break the loop.
 configured `cancelCause` string is the member's `reason`, not a bare cause, and
 the config surface is unchanged by that. See [Notes](#notes) for why the object
 matters.
+
+## Single-call low-entropy repetition (off by default since v0.4.0)
+
+`repeatRatio` is the oldest content signal the guard has: the share of one call's
+4-character windows that already appeared earlier in the same call. Since v0.4.0
+it is **off by default** — `repeatRatio: 0`, which disables it, the same
+convention `similarityThreshold` already used.
+
+The reason is a measurement, made for issue
+[#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4). A
+reporter was steered out of a turn that had just produced an ordinary table, and
+attributed it to the 4-character gram being "about two Chinese words". Run on the
+shipped function, whole call, at ~2,400 characters:
+
+| text | chars | `repeatRatio` |
+|---|---|---|
+| ordinary Chinese deliberation | 2,400 | 0.81 |
+| ordinary English prose | 2,400 | 0.82 |
+| eight sentences cycled (a real stall) | 2,400 | 0.90 |
+| legitimate log/table listing | 2,400 | 0.98 |
+| `好。执行。` repeated | 3,000 | 1.00 |
+
+English scores *higher* than Chinese, so a language-aware window would not have
+helped. What moves the number is **length**: the same coherent Chinese material
+measures 0.57 at 600 characters, 0.73 at 1,200, 0.78 at 1,800, 0.79 at 2,048 and
+0.81 at 2,400. Because `minReasoningChars` is 2,048, every call this arm is
+allowed to judge already sits in the range where ordinary prose scores 0.79–0.82
+— so the old default of 0.5 flagged prose in both scripts, and raising it does
+not fix that: 0.85 stops firing on prose but leaves the legitimate listing (0.98)
+only 0.02 from a real loop (1.00). The three shapes overlap, so no threshold on
+this statistic separates them.
+
+The rule is kept rather than deleted — it is exact for the shape it was built
+for, a single call cycling its own wording — and it is available on request:
+
+```ts
+ctx.plugin(thinkingLoopGuard, { repeatRatio: 0.9 })
+```
+
+Its notice also changed in the same release: it used to assert "a self-repeating
+reasoning loop", which the measure never established. It now states what was
+measured — an unusually high share of repeated wording inside a single call.
+
+**What actually detects a loop is the trio of breakers documented further down**
+— `maxRepeatedText`, `maxRepeatedCycleChars` and `minReasoningNoveltyRatio` — which
+run mid-call and test exact shape (a repeated chunk, a repeating period, a
+collapsed sentence inventory) rather than a coverage ratio.
 
 ## Single-call repetition (`maxRepeatedText`)
 
@@ -330,7 +376,7 @@ interface Config {
   maxThinkingSteps?: number
   /** Minimum reasoning text in one call before it is judged at all. Default 2048 chars. */
   minReasoningChars?: number
-  /** Intra-call repeated-gram coverage at which a call is flagged. Language-agnostic (handles CJK, no whitespace). Default 0.5. */
+  /** Intra-call repeated-gram coverage at which a call is flagged. `0` disables it, which is the default since v0.4.0. Set it explicitly (e.g. `0.9`) to judge one call. */
   repeatRatio?: number
   /** Cross-call similarity: how much of the previous call's distinct reasoning must reappear before this call counts as a repetition. 0 disables. Default 0.8. */
   similarityThreshold?: number
@@ -476,6 +522,7 @@ point: that failure is invisible to every per-call rule.
 
 | Version | Change |
 |---|---|
+| 0.4.0 | **The single-call `low-entropy` arm is off by default, and its notice stops claiming a loop** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4)). The reporter's source reading was correct and its diagnosis was not: `repeatRatio` saturates with length rather than biasing CJK. Measured on the shipped function at ~2,400 characters, ordinary Chinese scores 0.81 and ordinary English 0.82, a real eight-sentence cycle 0.90, a legitimate log/table 0.98 and a true `好。执行。` loop 1.00; on the same coherent material the ratio climbs 0.57 → 0.73 → 0.78 → 0.79 → 0.81 at 600/1,200/1,800/2,048/2,400 characters. Since `minReasoningChars` is 2,048, every call the arm may judge sits where prose already crosses the old default of 0.5, so neither 0.5 nor the reporter's proposed 0.7 separates, and 0.85 leaves the legitimate listing (0.98) only 0.02 from the loop (1.00) — the shapes overlap, so no threshold on this statistic works. The arm is kept rather than deleted, because it is exact for the shape it was built for; `repeatRatio: 0` (the new default) disables it, matching the convention `similarityThreshold` already used, and a brief call is still neither counted nor reset. The `low-entropy` notice now states what was measured instead of asserting "a self-repeating reasoning loop". The offline analyzer's defaults move with the plugin's and gain `--repeat-ratio`, so a recorded session can still be asked for the arm. `test/low-entropy-calibration.spec.mjs` pins the decision against 2,400-character samples of both scripts, the opt-in control, the default value, the notice wording, and the analyzer's agreement with the plugin — five of its nine arms fail on 0.3.3, each naming the behaviour this release adds. |
 | 0.3.3 | **The offline analyzer reads successful model calls again.** `f99b06eaed` ("embed assistant streams in format v2", first shipped in `dsh-v0.1.3-alpha.1`) split one model call across two events: `assistant/message` for a call that committed a surface message, `assistant/attempt` for a call that committed none. The analyzer dispatched on `assistant/chunk` and `assistant/attempt` only, so every **successful** call fell through to the skipped-type inventory: on a v2 session it reported `stalled 0/N` over the failed attempts alone, and its own `⚠ … look like assistant stream content` warning then explained away the mass it had just discarded. That is precisely the reading issue [#1](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/1) was opened on, so the tool that was supposed to answer the report was reproducing it. `assistant/message` is now a third readable format, sharing one flattening path with `assistant/attempt`; when a message's compacted `stream` omits a channel, the assembled `message.content` blocks complete it, each channel counted exactly once. The four new tests pin the success path, the block fallback, the once-per-channel rule in **both** directions, and the `block-start`/`block-end`/`usage`/`finish` chunk kinds as known framing rather than format drift. Five mutations were run against them: dropping the per-channel guard survived the original "both channels in the stream" fixture — that fixture is answered by an earlier short-circuit — so a half-populated-stream test was added until it died; removing the pre-short-circuit itself is an equivalent mutant, because the per-channel guards already skip both channels. |
 | 0.3.2 | **Admits the whole `0.2.1` line, which the previous range excluded — and that exclusion was a silent break, not a conservative one** (issue [#3](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/3)). The range ended at `>=0.2.0-rc.1 <0.2.1`, and dsh drops a profile bundle whose peers are unmet rather than warning about it (`unmetRequirements`, `packages/boot/app-boot/src/plugin-compatibility.ts`): installing the plugin beside a `0.2.1` dsh would have stopped it loading on the day that line shipped. The reason it was excluded is real but was answered with the wrong instrument: commit [`f028f25667`](https://github.com/deepseek-ai/deepseek-harness/commit/f028f25667) (2026-09-30, "remove runtime invariant plugins") deleted `@deepseek-ai/dsh-invariants` and every `<pkg>/invariant` subpath, so the arm that ran the plugin's synthesized `finish` through the real stream-grammar validator had nothing to call on those lines. Refusing the line protected the suite's completeness at the user's expense — a line the suite cannot fully test is still a line a user runs. The arm now **asks the shipped module where the line still publishes it and falls back to a frozen transcription** (`test/grammar.mjs`) where upstream removed it, naming the regime in the test title; `test/grammar.spec.mjs` holds the transcription to the module on every line that has one and reports itself skipped, with that reason, where none exists. `npm run test:probe-lines` re-measured **all twenty-two admitted lines** with every dsh peer pinned to the line: the fifteen lines through `0.2.0-rc.2` pass 135 tests, and each of the seven `0.2.1` lines passes 134 with exactly that one arm skipped — start there if a future line needs the same treatment. No `engines.dsh` field was added: in `unmetRequirements` it takes the decision alone, so declaring it would turn a measured per-line claim into an untested assertion that overrides the peer data. |
 | 0.3.1 | **The same code as 0.3.0, republished with a correct commit pointer.** `0.3.0` was published before its own commit existed, so the registry recorded the *previous* release's commit (`5f754cf`) as its `gitHead` — the tarball was right and the pointer was wrong, which is exactly the sort of thing a source-verifying consumer should not have to discover. No behaviour change; the file hashes of `lib/` are identical. Use this version. |

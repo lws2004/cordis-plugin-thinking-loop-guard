@@ -105,6 +105,18 @@
  * 0.06 is not a margin worth truncating a user's call over; verbatim
  * periodicity is 0 for every one of those samples.
  *
+ * v0.4.0 revisited that measurement from the other end (issue #4), where the
+ * same ratio was used not to cut a stream but to decide a call was stalled. Run
+ * on the shipped function over ~2,400 characters, ordinary Chinese scores 0.81
+ * and ordinary English 0.82, a real eight-sentence cycle 0.90, a legitimate
+ * log/table 0.98 and a `好。执行。` loop 1.00; on the same coherent material the
+ * number climbs 0.57 -> 0.73 -> 0.78 -> 0.79 -> 0.81 at 600/1,200/1,800/2,048/
+ * 2,400 characters. Because `minReasoningChars` is 2,048, every call the arm is
+ * allowed to judge sits where ordinary prose already crosses the old default of
+ * 0.5, so the arm is now opt-in (`repeatRatio: 0` disables it, and that is the
+ * default). The rule itself is unchanged and still exact for the shape it was
+ * built on.
+ *
  * ## Reasoning-channel repetition (discussion #9524, v0.2.0)
  *
  * Both rules above watch the call's **visible output**, and the plugin's own
@@ -204,9 +216,12 @@ export interface Config {
   minReasoningChars?: number
   /**
    * Intra-call low-entropy ratio: coverage of one call's reasoning text by
-   * repeated fixed-length grams. Language-agnostic (handles CJK with no
-   * whitespace): a degenerate "好。执行。" loop is near 1.0; coherent exploration
-   * is low. Only consulted once `minReasoningChars` is met. Default `0.5`.
+   * repeated fixed-length grams. `0` disables the signal, which is the default
+   * since v0.4.0 (issue #4): the measure saturates with length, and because
+   * `minReasoningChars` admits only calls long enough for ordinary prose to
+   * score 0.79-0.82, no threshold separates it from a real loop — the README's
+   * "Single-call low-entropy repetition" section carries the measurements. Set
+   * it explicitly to judge single-call repetition anyway.
    */
   repeatRatio?: number
   /**
@@ -369,7 +384,7 @@ type ResolvedConfig = Required<Config>
 export const Config: z<Config> = z.object({
   maxThinkingSteps: z.number().min(2).default(3),
   minReasoningChars: z.number().min(256).default(2048),
-  repeatRatio: z.number().min(0).max(1).default(0.5),
+  repeatRatio: z.number().min(0).max(1).default(0),
   similarityThreshold: z.number().min(0).max(1).default(0.8),
   escalate: z.union(['warn', 'steer', 'cancel']).default('steer'),
   maxFires: z.number().min(1).default(4),
@@ -575,11 +590,18 @@ export class LoopDetector {
       && containment(this.previous, current) >= this.config.similarityThreshold
     this.previous = current
 
+    // `repeatRatio: 0` disables this signal, the same convention
+    // `similarityThreshold` already uses. It is off by default since v0.4.0: the
+    // measure saturates with length, so at the `minReasoningChars` floor it
+    // scores ordinary prose as high as a real loop (README, "Single-call
+    // low-entropy repetition"; issue #4).
+    const lowEntropy = this.config.repeatRatio > 0
+      && repeatRatio(step.reasoning) >= this.config.repeatRatio
     const reason: StallReason | undefined = !step.hasOutput
       ? 'reasoning-only'
       : repeated
         ? 'repeated-material'
-        : repeatRatio(step.reasoning) >= this.config.repeatRatio
+        : lowEntropy
           ? 'low-entropy'
           : undefined
 
@@ -1094,7 +1116,7 @@ function reactionMessage(escalate: ResolvedConfig['escalate'], reason: StallReas
     ? 'several long reasoning-only calls with no output'
     : reason === 'repeated-material'
       ? 'several calls that restate the same reasoning without adding anything'
-      : 'a self-repeating reasoning loop'
+      : 'an unusually high share of repeated wording inside a single call'
   switch (escalate) {
     case 'warn':
       return `The agent has produced ${detail}. If this continues it will be interrupted.`

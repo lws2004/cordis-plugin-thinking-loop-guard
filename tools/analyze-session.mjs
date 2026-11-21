@@ -71,7 +71,7 @@ import { LoopDetector, SentenceUnitCounter, countRepeatedText, trailingCycle, tr
 const DEFAULT_CONFIG = {
   maxThinkingSteps: 3,
   minReasoningChars: 2048,
-  repeatRatio: 0.5,
+  repeatRatio: 0,
   similarityThreshold: 0.8,
   maxFires: 4,
   maxRepeatedText: 60,
@@ -88,7 +88,7 @@ function parseArgs(argv) {
   const config = { ...DEFAULT_CONFIG }
   let file
   let asJson = false
-  const flags = { '--similarity': 'similarityThreshold', '--threshold': 'maxThinkingSteps', '--min-chars': 'minReasoningChars', '--max-fires': 'maxFires', '--max-repeated-text': 'maxRepeatedText', '--max-repeated-cycle': 'maxRepeatedCycleChars', '--min-repeated-cycle': 'minRepeatedCycleChars', '--max-repeated-reasoning-cycle': 'maxRepeatedReasoningCycleChars', '--min-repeated-reasoning-cycle': 'minRepeatedReasoningCycleChars', '--min-reasoning-sentence-chars': 'minReasoningSentenceChars', '--min-reasoning-sentences': 'minReasoningSentences', '--min-reasoning-novelty': 'minReasoningNoveltyRatio' }
+  const flags = { '--similarity': 'similarityThreshold', '--threshold': 'maxThinkingSteps', '--min-chars': 'minReasoningChars', '--max-fires': 'maxFires', '--max-repeated-text': 'maxRepeatedText', '--max-repeated-cycle': 'maxRepeatedCycleChars', '--min-repeated-cycle': 'minRepeatedCycleChars', '--max-repeated-reasoning-cycle': 'maxRepeatedReasoningCycleChars', '--min-repeated-reasoning-cycle': 'minRepeatedReasoningCycleChars', '--min-reasoning-sentence-chars': 'minReasoningSentenceChars', '--min-reasoning-sentences': 'minReasoningSentences', '--min-reasoning-novelty': 'minReasoningNoveltyRatio', '--repeat-ratio': 'repeatRatio' }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--json') { asJson = true; continue }

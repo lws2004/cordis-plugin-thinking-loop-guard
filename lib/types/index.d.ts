@@ -105,6 +105,18 @@
  * 0.06 is not a margin worth truncating a user's call over; verbatim
  * periodicity is 0 for every one of those samples.
  *
+ * v0.4.0 revisited that measurement from the other end (issue #4), where the
+ * same ratio was used not to cut a stream but to decide a call was stalled. Run
+ * on the shipped function over ~2,400 characters, ordinary Chinese scores 0.81
+ * and ordinary English 0.82, a real eight-sentence cycle 0.90, a legitimate
+ * log/table 0.98 and a `好。执行。` loop 1.00; on the same coherent material the
+ * number climbs 0.57 -> 0.73 -> 0.78 -> 0.79 -> 0.81 at 600/1,200/1,800/2,048/
+ * 2,400 characters. Because `minReasoningChars` is 2,048, every call the arm is
+ * allowed to judge sits where ordinary prose already crosses the old default of
+ * 0.5, so the arm is now opt-in (`repeatRatio: 0` disables it, and that is the
+ * default). The rule itself is unchanged and still exact for the shape it was
+ * built on.
+ *
  * ## Reasoning-channel repetition (discussion #9524, v0.2.0)
  *
  * Both rules above watch the call's **visible output**, and the plugin's own
@@ -198,9 +210,12 @@ export interface Config {
     minReasoningChars?: number;
     /**
      * Intra-call low-entropy ratio: coverage of one call's reasoning text by
-     * repeated fixed-length grams. Language-agnostic (handles CJK with no
-     * whitespace): a degenerate "好。执行。" loop is near 1.0; coherent exploration
-     * is low. Only consulted once `minReasoningChars` is met. Default `0.5`.
+     * repeated fixed-length grams. `0` disables the signal, which is the default
+     * since v0.4.0 (issue #4): the measure saturates with length, and because
+     * `minReasoningChars` admits only calls long enough for ordinary prose to
+     * score 0.79-0.82, no threshold separates it from a real loop — the README's
+     * "Single-call low-entropy repetition" section carries the measurements. Set
+     * it explicitly to judge single-call repetition anyway.
      */
     repeatRatio?: number;
     /**

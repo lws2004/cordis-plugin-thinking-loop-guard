@@ -7,7 +7,7 @@
 #         config:
 #           maxThinkingSteps: 3
 #           minReasoningChars: 2048
-#           repeatRatio: 0.5
+#           repeatRatio: 0        # off by default; set e.g. 0.9 to judge one call's repetition
 #           escalate: steer
 #           cancelCause: thinking-loop
 
