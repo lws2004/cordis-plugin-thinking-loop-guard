@@ -73,14 +73,36 @@ function cordisSpecFor(line) {
 }
 
 /**
- * Every dsh package a line's own `dsh-agent` names as a peer, plus the two this
- * source imports — the set that has to be pinned together for the tree to be the
- * line rather than a mixture of it.
+ * Every dsh package the line's own manifests name as a peer, closed transitively
+ * over the packages so named — the set that has to be pinned together for the
+ * tree to be the line rather than a mixture of it.
+ *
+ * Reading this off `dsh-agent` alone was correct only while that package's peer
+ * list was a superset of every dsh peer anywhere in the tree. It stopped being a
+ * superset at `0.2.2-rc.5`: `dsh-llm` declares `@deepseek-ai/dsh-error` as a peer
+ * of its own, and `dsh-agent` does not name it. Because the install runs with
+ * `--legacy-peer-deps`, npm then never puts `dsh-error` in the tree, and the
+ * measurement dies before the suite starts with
+ *
+ *   Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-error'
+ *   imported from .../node_modules/@deepseek-ai/dsh-llm/lib/index.js
+ *
+ * (measured 2026-11-23 on `--line=0.2.2-rc.5`). That reads as "the line is
+ * broken" when it is the probe that left a package out, so the closure follows
+ * whichever package declares the peer, not one designated package.
  */
 function linePeers(line) {
-  const declared = Object.keys(manifest('@deepseek-ai/dsh-agent', line)?.peerDependencies ?? {})
-    .filter((name) => name.startsWith('@deepseek-ai/dsh-'))
-  return [...new Set([...declared, ...PEER_DEPS])].sort()
+  const pinned = new Set(PEER_DEPS)
+  const queue = ['@deepseek-ai/dsh-agent', ...PEER_DEPS]
+  for (const name of queue) {
+    const declared = manifest(name, line)?.peerDependencies ?? {}
+    for (const dep of Object.keys(declared)) {
+      if (!dep.startsWith('@deepseek-ai/dsh-') || pinned.has(dep)) continue
+      pinned.add(dep)
+      queue.push(dep)
+    }
+  }
+  return [...pinned].sort()
 }
 
 /** Install one line into its own copy and report what actually derived. */

@@ -11,7 +11,7 @@
 
 /**
  * Every `@deepseek-ai/dsh-agent` / `@deepseek-ai/dsh-llm` version published as
- * of 2026-10-18, oldest first; `npm view @deepseek-ai/dsh-agent versions`
+ * of 2026-11-23, oldest first; `npm view @deepseek-ai/dsh-agent versions`
  * refreshes it.
  *
  * Deliberately frozen: it is a record of what the range was checked against, not
@@ -30,7 +30,10 @@ export const PUBLISHED = [
   '0.1.7-alpha.1', '0.1.7-alpha.2', '0.1.7-rc.1', '0.1.7-rc.2',
   '0.2.0-rc.1', '0.2.0-rc.2',
   '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.3', '0.2.1-alpha.4', '0.2.1-alpha.5',
-  '0.2.1-rc.1', '0.2.1-rc.2',
+  '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5',
+  '0.2.2-alpha.2', '0.2.2-alpha.3',
+  '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5',
+  '0.2.3-alpha.1', '0.2.3-alpha.2',
 ]
 
 /**
@@ -57,7 +60,9 @@ export const SUPPORTED = [
   '0.1.7-alpha.1', '0.1.7-alpha.2', '0.1.7-rc.1', '0.1.7-rc.2',
   '0.2.0-rc.1', '0.2.0-rc.2',
   '0.2.1-alpha.1', '0.2.1-alpha.2', '0.2.1-alpha.3', '0.2.1-alpha.4', '0.2.1-alpha.5',
-  '0.2.1-rc.1', '0.2.1-rc.2',
+  '0.2.1-rc.1', '0.2.1-rc.2', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5',
+  '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2-rc.5',
+  '0.2.3-alpha.1', '0.2.3-alpha.2',
 ]
 
 /**
@@ -99,3 +104,36 @@ export const EXCLUDED = []
 
 /** The dsh packages whose peer range is being measured. */
 export const PEER_DEPS = ['@deepseek-ai/dsh-agent', '@deepseek-ai/dsh-llm']
+
+/**
+ * Every `@deepseek-ai/cordis` version published as of 2026-11-23, oldest first;
+ * `npm view @deepseek-ai/cordis versions` refreshes it.
+ *
+ * A second frozen record, because cordis is the plugin's other peer and moves on
+ * its own schedule. A range that admits a dsh line but not the cordis that line
+ * installs still drops the bundle for an unmet peer, which is silent — so the
+ * two ranges have to be held to the same standard.
+ */
+export const CORDIS_PUBLISHED = [
+  '4.0.1-rc.1', '4.0.1-rc.4', '4.0.1', '4.0.2', '4.0.3', '4.0.4',
+  '4.0.5-alpha.1', '4.0.5-alpha.2', '4.0.5', '4.0.6-alpha.1', '4.0.6-alpha.2',
+  '4.1.0', '4.2.0-alpha.1',
+]
+
+/**
+ * The cordis builds the supported lines' own specs admit, which is the set the
+ * peer range has to cover: `4.0.2` (pinned exactly by `0.1.5-rc.3`), `4.0.3` and
+ * `4.0.4` (`^4.0.2` on the 0.1.2 line, `~4.0.4` on 0.1.7 through 0.2.0),
+ * `4.0.5-alpha.1` through `4.0.5` (`~4.0.5-alpha.1` on `0.2.1-alpha.1`, whose
+ * interval also admits the two alpha builds), `4.1.0` (`~4.1.0` from
+ * `0.2.2-rc.1` on) and `4.2.0-alpha.1` (`~4.2.0-alpha.1` on `0.2.3-alpha.2`).
+ *
+ * `4.0.6-alpha.*` is published but no supported line's spec reaches it, so it
+ * stays out — the same rule the dsh list follows: a build earns admission by
+ * being one a measured line installs.
+ */
+export const CORDIS_SUPPORTED = [
+  '4.0.2', '4.0.3', '4.0.4',
+  '4.0.5-alpha.1', '4.0.5-alpha.2', '4.0.5',
+  '4.1.0', '4.2.0-alpha.1',
+]

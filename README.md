@@ -522,6 +522,7 @@ point: that failure is invisible to every per-call rule.
 
 | Version | Change |
 |---|---|
+| 0.4.1 | **Admits the `0.2.2` and `0.2.3` lines, which the shipped range refused, and the cordis build the newest of them installs.** `dsh`'s own `next` tag is `0.2.2-rc.5` and its `alpha` tag `0.2.3-alpha.2`, so every default install resolved into an `ERESOLVE`: the range ended at `>=0.2.1-alpha.1 <0.3.0-0`, whose comparators name no `0.2.2` tuple, so under npm's reading both lines were refused. `@deepseek-ai/cordis` was worse and older: `^4.0.2` refuses `4.2.0-alpha.1` under both readings and `4.0.5-alpha.1` under npm's — the builds `0.2.3-alpha.2` and `0.2.1-alpha.1` respectively install. The last segment becomes three (`<0.2.2-0`, then `0.2.2-rc.1`–`0.2.3`, then `0.2.3-alpha.1`–`0.3.0-0`) and cordis gets four, so both readings admit the same set again; `0.2.2-alpha.2`/`alpha.3` stay out because nothing was run against them. Fixing the instrument came first and is part of the release: the probe pinned each line's peers off that line's own `dsh-agent` alone, and from `0.2.2-rc.5` on `@deepseek-ai/dsh-llm` declares a peer of its own, `@deepseek-ai/dsh-error`, which `dsh-agent` never names — so the probe's tree was missing that package and the suite died with `ERR_MODULE_NOT_FOUND` before a single test ran, which reads as "the line is broken" when it is the probe that left a package out. `linePeers` now closes over whichever package declares a peer, transitively. `npm run test:probe-lines` then re-measured **every** admitted line — thirty-two, including the twelve versions published since the record was frozen on 2026-10-18 — and all pass: the fifteen lines through `0.2.0-rc.2` report 141 tests, the seventeen from `0.2.1-alpha.1` on 140 plus the one grammar arm those lines must skip. `test/peer-range.spec.mjs` gains the same computed-admission check for cordis that the dsh pair already had, and `test/peer-lines.mjs` carries a frozen cordis list beside the dsh one. |
 | 0.4.0 | **The single-call `low-entropy` arm is off by default, and its notice stops claiming a loop** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4)). The reporter's source reading was correct and its diagnosis was not: `repeatRatio` saturates with length rather than biasing CJK. Measured on the shipped function at ~2,400 characters, ordinary Chinese scores 0.81 and ordinary English 0.82, a real eight-sentence cycle 0.90, a legitimate log/table 0.98 and a true `好。执行。` loop 1.00; on the same coherent material the ratio climbs 0.57 → 0.73 → 0.78 → 0.79 → 0.81 at 600/1,200/1,800/2,048/2,400 characters. Since `minReasoningChars` is 2,048, every call the arm may judge sits where prose already crosses the old default of 0.5, so neither 0.5 nor the reporter's proposed 0.7 separates, and 0.85 leaves the legitimate listing (0.98) only 0.02 from the loop (1.00) — the shapes overlap, so no threshold on this statistic works. The arm is kept rather than deleted, because it is exact for the shape it was built for; `repeatRatio: 0` (the new default) disables it, matching the convention `similarityThreshold` already used, and a brief call is still neither counted nor reset. The `low-entropy` notice now states what was measured instead of asserting "a self-repeating reasoning loop". The offline analyzer's defaults move with the plugin's and gain `--repeat-ratio`, so a recorded session can still be asked for the arm. `test/low-entropy-calibration.spec.mjs` pins the decision against 2,400-character samples of both scripts, the opt-in control, the default value, the notice wording, and the analyzer's agreement with the plugin — five of its nine arms fail on 0.3.3, each naming the behaviour this release adds. |
 | 0.3.3 | **The offline analyzer reads successful model calls again.** `f99b06eaed` ("embed assistant streams in format v2", first shipped in `dsh-v0.1.3-alpha.1`) split one model call across two events: `assistant/message` for a call that committed a surface message, `assistant/attempt` for a call that committed none. The analyzer dispatched on `assistant/chunk` and `assistant/attempt` only, so every **successful** call fell through to the skipped-type inventory: on a v2 session it reported `stalled 0/N` over the failed attempts alone, and its own `⚠ … look like assistant stream content` warning then explained away the mass it had just discarded. That is precisely the reading issue [#1](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/1) was opened on, so the tool that was supposed to answer the report was reproducing it. `assistant/message` is now a third readable format, sharing one flattening path with `assistant/attempt`; when a message's compacted `stream` omits a channel, the assembled `message.content` blocks complete it, each channel counted exactly once. The four new tests pin the success path, the block fallback, the once-per-channel rule in **both** directions, and the `block-start`/`block-end`/`usage`/`finish` chunk kinds as known framing rather than format drift. Five mutations were run against them: dropping the per-channel guard survived the original "both channels in the stream" fixture — that fixture is answered by an earlier short-circuit — so a half-populated-stream test was added until it died; removing the pre-short-circuit itself is an equivalent mutant, because the per-channel guards already skip both channels. |
 | 0.3.2 | **Admits the whole `0.2.1` line, which the previous range excluded — and that exclusion was a silent break, not a conservative one** (issue [#3](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/3)). The range ended at `>=0.2.0-rc.1 <0.2.1`, and dsh drops a profile bundle whose peers are unmet rather than warning about it (`unmetRequirements`, `packages/boot/app-boot/src/plugin-compatibility.ts`): installing the plugin beside a `0.2.1` dsh would have stopped it loading on the day that line shipped. The reason it was excluded is real but was answered with the wrong instrument: commit [`f028f25667`](https://github.com/deepseek-ai/deepseek-harness/commit/f028f25667) (2026-09-30, "remove runtime invariant plugins") deleted `@deepseek-ai/dsh-invariants` and every `<pkg>/invariant` subpath, so the arm that ran the plugin's synthesized `finish` through the real stream-grammar validator had nothing to call on those lines. Refusing the line protected the suite's completeness at the user's expense — a line the suite cannot fully test is still a line a user runs. The arm now **asks the shipped module where the line still publishes it and falls back to a frozen transcription** (`test/grammar.mjs`) where upstream removed it, naming the regime in the test title; `test/grammar.spec.mjs` holds the transcription to the module on every line that has one and reports itself skipped, with that reason, where none exists. `npm run test:probe-lines` re-measured **all twenty-two admitted lines** with every dsh peer pinned to the line: the fifteen lines through `0.2.0-rc.2` pass 135 tests, and each of the seven `0.2.1` lines passes 134 with exactly that one arm skipped — start there if a future line needs the same treatment. No `engines.dsh` field was added: in `unmetRequirements` it takes the decision alone, so declaring it would turn a measured per-line claim into an untested assertion that overrides the peer data. |
@@ -544,14 +545,16 @@ point: that failure is invisible to every per-call rule.
 
 ## Compatibility
 
-- **Every published dsh line from 0.1.2-rc.1 through 0.2.1-rc.2** — twenty-two
-  lines — works: each has had the full suite run against it with **every** dsh
-  package pinned to that single line (`tsc` clean). That matrix is not a table
+- **Every published dsh line from 0.1.2-rc.1 through 0.2.3-alpha.2** —
+  thirty-two lines — works: each has had the full suite run against it with
+  **every** dsh package pinned to that single line (`tsc` clean). That matrix is
+  not a table
   kept by hand: `npm run test:probe-lines` installs each line into its own tree
   and runs it, and `test/peer-lines.mjs` is the record both it and the range test
   read.
-- The suite reports **135 tests** on the fifteen lines through `0.2.0-rc.2`, and
-  **134 passing plus one skipped** on each of the seven `0.2.1` lines. The skipped
+- The suite reports **141 tests** on the fifteen lines through `0.2.0-rc.2`, and
+  **140 passing plus one skipped** on each of the seventeen lines from
+  `0.2.1-alpha.1` on. The skipped
   arm is the one that holds this plugin's frozen stream-grammar transcription to
   the *shipped* validator: upstream deleted that module on 2026-09-30
   (`f028f25667`, "remove runtime invariant plugins"), so from `0.2.1-alpha.1` on
@@ -570,7 +573,13 @@ point: that failure is invisible to every per-call rule.
 - The guard needs `@deepseek-ai/dsh-agent` / `@deepseek-ai/dsh-llm`:
 
   ```
-  >=0.1.2-rc.1 <0.1.3 || >=0.1.3-alpha.2 <0.1.4 || >=0.1.5-alpha.1 <0.2.0 || >=0.1.6-alpha.1 <0.2.0 || >=0.1.7-alpha.1 <0.2.0 || >=0.2.0-rc.1 <0.2.1 || >=0.2.1-alpha.1 <0.3.0-0
+  >=0.1.2-rc.1 <0.1.3 || >=0.1.3-alpha.2 <0.1.4 || >=0.1.5-alpha.1 <0.2.0 || >=0.1.6-alpha.1 <0.2.0 || >=0.1.7-alpha.1 <0.2.0 || >=0.2.0-rc.1 <0.2.1 || >=0.2.1-alpha.1 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3 || >=0.2.3-alpha.1 <0.3.0-0
+  ```
+
+  and `@deepseek-ai/cordis`, across the builds those lines install:
+
+  ```
+  >=4.0.2 <4.0.5 || >=4.0.5-alpha.1 <4.0.6-0 || >=4.1.0 <4.2.0 || >=4.2.0-alpha.1 <5
   ```
 
 ### Why the peer range looks like that
@@ -590,15 +599,17 @@ you have to avoid both:
 ">=0.1.2-rc.1 <0.2.0"
 
 // What we ship: one comparator per supported tuple line.
-">=0.1.2-rc.1 <0.1.3 || >=0.1.3-alpha.2 <0.1.4 || >=0.1.5-alpha.1 <0.2.0 || >=0.1.6-alpha.1 <0.2.0 || >=0.1.7-alpha.1 <0.2.0 || >=0.2.0-rc.1 <0.2.1 || >=0.2.1-alpha.1 <0.3.0-0"
+">=0.1.2-rc.1 <0.1.3 || >=0.1.3-alpha.2 <0.1.4 || >=0.1.5-alpha.1 <0.2.0 || >=0.1.6-alpha.1 <0.2.0 || >=0.1.7-alpha.1 <0.2.0 || >=0.2.0-rc.1 <0.2.1 || >=0.2.1-alpha.1 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3 || >=0.2.3-alpha.1 <0.3.0-0"
 ```
 
-Several generations are in active use at once — as of this release the `0.2.1`
-line is published up to `0.2.1-rc.2` and has not reached a stable `0.2.1` yet,
-while the individual packages carry staler `latest` tags of their own (`dsh-agent`
-still says `0.1.0-rc.6`) — so one comparator per live tuple is needed. The newest
-comparator ends at `<0.3.0-0` rather than at a fixed patch: `0.3.0-0` is the
-lowest possible `0.3.0` prerelease, so every `0.2.1` build is admitted while the
+Several generations are in active use at once — as of this release no dsh line has
+reached a stable version: `0.2.1` went to `0.2.1-rc.5`, `0.2.2` to `0.2.2-rc.5`
+and `0.2.3` is at `0.2.3-alpha.2`, while the individual packages carry staler
+`latest` tags of their own (`dsh-agent` still says `0.1.0-rc.6`, and the newest
+builds sit on `next` and `alpha`) — so one comparator per live tuple is needed.
+The newest comparator ends at `<0.3.0-0` rather than at a fixed patch: `0.3.0-0`
+is the lowest possible `0.3.0` prerelease, so every `0.2.3` build is admitted
+while the
 next minor line still has to earn its place by being measured. v0.1.1 shipped
 the first form and could not be installed at all (`ETARGET`); v0.1.2 shipped the
 second and rejected the `0.1.5` line (`ERESOLVE`); v0.1.6 shipped a union that had
@@ -608,9 +619,10 @@ line, newest release included, for a plugin whose suite passes on both.
 That segment is written as its own comparator rather than by widening the one
 before it to `>=0.2.0-rc.1 <0.3.0-0`, and the difference is not cosmetic — it
 matters only on the *other* reading of the same range. Measured with `semver@7`
-over the published list: `>=0.2.0-rc.1 <0.3.0-0` admits **15** of the 22 lines
-under default semantics and all 22 with `includePrerelease: true`, while the
-shipped segments admit the same 22 on both readings. A prerelease passes a group
+over the published list: `>=0.2.0-rc.1 <0.3.0-0` admits **2** of today's 49
+published versions under default semantics and 21 with `includePrerelease: true`,
+while the shipped segments admit the same 32 on both readings. A prerelease
+passes a group
 only when a comparator in the *same* `major.minor.patch` tuple carries a
 prerelease tag, and `0.2.1-alpha.1` has no comparator of that tuple in the wide
 form. dsh reads the range with `includePrerelease: true`
@@ -620,8 +632,9 @@ two-consumer split this file already documents for the old union, one level
 finer.
 
 The range deliberately admits **only** the lines this plugin is tested on: the
-twenty-two listed in `test/peer-lines.mjs`, and nothing else among the published
-versions. Everything older (`0.1.0-rc.*`, `0.1.1-rc.*`, `0.1.2-alpha.*`) gets a
+thirty-two listed in `test/peer-lines.mjs`, and nothing else among the published
+versions — `0.2.2-alpha.2` and `0.2.2-alpha.3` included, because nothing was run
+against them. Everything older (`0.1.0-rc.*`, `0.1.1-rc.*`, `0.1.2-alpha.*`) gets a
 loud `ERESOLVE` rather than a silent runtime failure on a generation the guard has
 never been exercised against. Add a comparator for your line only after running the suite against it —
 `test/peer-range.spec.mjs` computes this set with `semver` and fails if the range
