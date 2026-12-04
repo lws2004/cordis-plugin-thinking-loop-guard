@@ -579,10 +579,23 @@ export class LoopDetector {
    * @returns the reason it counted as stalled, or `undefined` when it was progress.
    */
   observe(step: StepObservation): StallReason | undefined {
-    // A short burst is normal and carries too little material to judge. It is
-    // neither counted nor treated as progress — it must not clear a run built
-    // from substantive steps.
-    if (step.reasoning.length < this.config.minReasoningChars) return undefined
+    // Too little reasoning to judge for repetition — but the call's output still
+    // answers whether it was progress, and that answer does not need the floor.
+    //
+    // A reasoning-only burst is neither counted nor treated as progress: its
+    // material is too thin to judge, and it must not clear a run built from
+    // substantive steps. A call that DID produce visible output is progress by
+    // the same rule the `reasoning-only` branch uses (`!hasOutput`), so it ends
+    // the run. Holding the counter across it made the count non-consecutive: a
+    // normal answer of 2,026 characters against a 2,048 floor left two stalls
+    // standing, and the next stalled call fired on a run that real work had
+    // already interrupted (issue #4, amplifier 1).
+    if (step.reasoning.length < this.config.minReasoningChars) {
+      if (!step.hasOutput) return undefined
+      this.stalled = 0
+      this.lastReason = undefined
+      return undefined
+    }
 
     const current = grams(step.reasoning)
     const repeated = this.previous !== undefined
