@@ -122,10 +122,11 @@ Its notice also changed in the same release: it used to assert "a self-repeating
 reasoning loop", which the measure never established. It now states what was
 measured — an unusually high share of repeated wording inside a single call.
 
-**What actually detects a loop is the trio of breakers documented further down**
-— `maxRepeatedText`, `maxRepeatedCycleChars` and `minReasoningNoveltyRatio` — which
-run mid-call and test exact shape (a repeated chunk, a repeating period, a
-collapsed sentence inventory) rather than a coverage ratio.
+**What actually detects a loop is the breakers documented further down** —
+`maxRepeatedText`, `maxRepeatedCycleChars`, `maxRepeatedReasoningCycleChars`,
+`maxRepeatedArgumentCycleChars` and `minReasoningNoveltyRatio` — which run
+mid-call and test exact shape (a repeated chunk, a repeating period, a collapsed
+sentence inventory) rather than a coverage ratio.
 
 ## Single-call repetition (`maxRepeatedText`)
 
@@ -277,6 +278,45 @@ pro-tier model does not degrade in the same environment says the propensity is
 model- and tier-side, which is why this plugin deliberately offers no fallback
 model and no automatic retry.
 
+## Tool-call arguments (`maxRepeatedArgumentCycleChars`, `maxToolArgumentChars`)
+
+Every breaker above watches visible text or reasoning. The next report is the
+channel neither of them receives:
+
+> [discussion #14925](https://github.com/deepseek-ai/deepseek-harness/discussions/14925)
+> — Windows, `dsh 0.2.2-rc.5`, a `generate_image` call with image generation
+> enabled: **44,791 argument deltas over nearly fifteen minutes**, about 97% of
+> them drawn from the same five short fragments (`{"pro`, `mpt": "`, `a cat`,
+> `", "siz`, `e": 1}`). The arguments never formed valid JSON, the tool never
+> ran, and the turn ended only when the provider dropped the stream
+> (`PI_AI_ERROR`). Fifteen minutes of a session spent on a call that could not
+> produce anything.
+
+`tool-call-delta` carries neither visible text nor reasoning, so it reached no
+rule at all — and the per-call detector only judges a call once it ends, which
+this one never did. The gap was structural: a stream bleeding in the one channel
+nothing observed.
+
+`maxRepeatedArgumentCycleChars` (default `64`) applies the same periodic-tail
+scan to a call's accumulated arguments, per tool-call block: a tail repeating one
+period no longer than that, spanning at least `minRepeatedArgumentCycleChars`
+(default `256`), ends the stream with the same terminal `REPETITIVE_OUTPUT`
+finish and the same pre-queued correction. Blocks are keyed by their own index,
+so two parallel calls are judged separately — a stuck call is cut while its
+sibling keeps streaming.
+
+`maxToolArgumentChars` (default `0`, off) is the coarse alternative for a
+deployment that would rather bound the size than judge the shape: a flat
+cumulative budget for one call's arguments, in characters. Both rules name the
+tool in the notice and in the log line, because "a tool call was cut" is not
+enough to act on when several are in flight.
+
+Cutting a call mid-arguments is safe for what runs next: the loop reads the
+assembled blocks only when the finish is **not** an error
+(`packages/core/agent-loop/src/agent.ts`), so a truncated call is recorded as a
+failed attempt and never dispatched. The half-formed call stays in the session
+log; it does not execute.
+
 ## Reasoning that has run out of material (`minReasoningNoveltyRatio`)
 
 Every rule above measures a **shape**: is the tail periodic, is the call silent,
@@ -396,6 +436,12 @@ interface Config {
   maxRepeatedReasoningCycleChars?: number
   /** Shortest reasoning tail span that must be an exact repetition of one period before the reasoning rule fires. Default 256. */
   minRepeatedReasoningCycleChars?: number
+  /** Longest repeating period of a TOOL CALL's arguments, in characters, that ends the stream mid-call. 0 disables. Default 64. */
+  maxRepeatedArgumentCycleChars?: number
+  /** Shortest argument tail span that must be an exact repetition of one period before the argument rule fires. Default 256. */
+  minRepeatedArgumentCycleChars?: number
+  /** Cumulative argument characters one tool call may stream before it is cut. 0 disables. Default 0. */
+  maxToolArgumentChars?: number
   /** Shortest sentence unit of the REASONING, in characters, that counts toward the density measure. Default 8. */
   minReasoningSentenceChars?: number
   /** Sentence units a call must produce before its density is judged at all. Default 64. */
@@ -529,6 +575,7 @@ point: that failure is invisible to every per-call rule.
 
 | Version | Change |
 |---|---|
+| 0.5.0 | **Tool-call arguments get their own breaker** (discussion [#14925](https://github.com/deepseek-ai/deepseek-harness/discussions/14925)). One `generate_image` call streamed 44,791 argument deltas over nearly fifteen minutes, ~97% of them from five cycling fragments, and never formed JSON; the breakers above read visible text and reasoning only, so `tool-call-delta` reached none of them, and the per-call detector judges a call only after it ends — which this one never did. `maxRepeatedArgumentCycleChars` (default `64`, floor `256`) runs the periodic-tail scan on a call's accumulated arguments, keyed by block index so parallel calls are judged separately; `maxToolArgumentChars` (default `0`, off) is a flat cumulative budget for deployments that prefer a size bound. Both route into the existing terminal `REPETITIVE_OUTPUT` finish and name the tool, and the cut is safe for dispatch because the loop reads assembled blocks only when the finish is not an error. `test/tool-argument-breaker.spec.mjs` fails on `0.4.2` on its own assertions — the reported shape not cut, and the tool not named. |
 | 0.4.2 | **A short call that produced output now ends the stalled run instead of being skipped** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4), amplifier 1). The entry point checked `minReasoningChars` before it looked at `hasOutput`, so a call under the floor returned early and neither counted nor reset — and the floor is 2,048, which real answers sit under: the report's own session had a normal answer at 2,026 characters. Two stalls before it and one after made three, and the guard steered at a point where the user was waiting for a decision. The output signal does not need the material floor: a call that emitted visible text or a tool call is progress by the same rule the `reasoning-only` branch uses (`!hasOutput`), so it now clears the counter. A short **reasoning-only** burst still neither counts nor resets, which is what the floor is for — its material is too thin to judge for repetition. The practical difference is that the count is now consecutive by construction: the same three-stall run separated by an answer no longer fires, and it does fire again once three stalled calls actually follow each other. `test/detection.spec.mjs` states both halves — the reasoning-only burst that must hold the run, and the answer that must end it — and the second fails on `0.4.1` on its own assertion, with no missing symbol to blame. The offline analyzer needed no change: it calls the same `observe`. |
 | 0.4.1 | **Admits the `0.2.2` and `0.2.3` lines, which the shipped range refused, and the cordis build the newest of them installs.** `dsh`'s own `next` tag is `0.2.2-rc.5` and its `alpha` tag `0.2.3-alpha.2`, so every default install resolved into an `ERESOLVE`: the range ended at `>=0.2.1-alpha.1 <0.3.0-0`, whose comparators name no `0.2.2` tuple, so under npm's reading both lines were refused. `@deepseek-ai/cordis` was worse and older: `^4.0.2` refuses `4.2.0-alpha.1` under both readings and `4.0.5-alpha.1` under npm's — the builds `0.2.3-alpha.2` and `0.2.1-alpha.1` respectively install. The last segment becomes three (`<0.2.2-0`, then `0.2.2-rc.1`–`0.2.3`, then `0.2.3-alpha.1`–`0.3.0-0`) and cordis gets four, so both readings admit the same set again; `0.2.2-alpha.2`/`alpha.3` stay out because nothing was run against them. Fixing the instrument came first and is part of the release: the probe pinned each line's peers off that line's own `dsh-agent` alone, and from `0.2.2-rc.5` on `@deepseek-ai/dsh-llm` declares a peer of its own, `@deepseek-ai/dsh-error`, which `dsh-agent` never names — so the probe's tree was missing that package and the suite died with `ERR_MODULE_NOT_FOUND` before a single test ran, which reads as "the line is broken" when it is the probe that left a package out. `linePeers` now closes over whichever package declares a peer, transitively. `npm run test:probe-lines` then re-measured **every** admitted line — thirty-two, including the twelve versions published since the record was frozen on 2026-10-18 — and all pass: the fifteen lines through `0.2.0-rc.2` report 141 tests, the seventeen from `0.2.1-alpha.1` on 140 plus the one grammar arm those lines must skip. `test/peer-range.spec.mjs` gains the same computed-admission check for cordis that the dsh pair already had, and `test/peer-lines.mjs` carries a frozen cordis list beside the dsh one. |
 | 0.4.0 | **The single-call `low-entropy` arm is off by default, and its notice stops claiming a loop** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4)). The reporter's source reading was correct and its diagnosis was not: `repeatRatio` saturates with length rather than biasing CJK. Measured on the shipped function at ~2,400 characters, ordinary Chinese scores 0.81 and ordinary English 0.82, a real eight-sentence cycle 0.90, a legitimate log/table 0.98 and a true `好。执行。` loop 1.00; on the same coherent material the ratio climbs 0.57 → 0.73 → 0.78 → 0.79 → 0.81 at 600/1,200/1,800/2,048/2,400 characters. Since `minReasoningChars` is 2,048, every call the arm may judge sits where prose already crosses the old default of 0.5, so neither 0.5 nor the reporter's proposed 0.7 separates, and 0.85 leaves the legitimate listing (0.98) only 0.02 from the loop (1.00) — the shapes overlap, so no threshold on this statistic works. The arm is kept rather than deleted, because it is exact for the shape it was built for; `repeatRatio: 0` (the new default) disables it, matching the convention `similarityThreshold` already used, and a brief call is still neither counted nor reset. The `low-entropy` notice now states what was measured instead of asserting "a self-repeating reasoning loop". The offline analyzer's defaults move with the plugin's and gain `--repeat-ratio`, so a recorded session can still be asked for the arm. `test/low-entropy-calibration.spec.mjs` pins the decision against 2,400-character samples of both scripts, the opt-in control, the default value, the notice wording, and the analyzer's agreement with the plugin — five of its nine arms fail on 0.3.3, each naming the behaviour this release adds. |
