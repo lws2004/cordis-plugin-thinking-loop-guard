@@ -311,6 +311,12 @@ cumulative budget for one call's arguments, in characters. Both rules name the
 tool in the notice and in the log line, because "a tool call was cut" is not
 enough to act on when several are in flight.
 
+The cycle rule is **on by default**, unlike the single-call `low-entropy` arm:
+its verdict is exact periodicity, measured at **0** on every legitimate
+generated document in the calibration set, so it does not need the opt-in that
+statistic did. Set `maxRepeatedArgumentCycleChars: 0` to switch it off and keep
+only an explicit budget, or set both to `0` to leave the channel unobserved.
+
 Cutting a call mid-arguments is safe for what runs next: the loop reads the
 assembled blocks only when the finish is **not** an error
 (`packages/core/agent-loop/src/agent.ts`), so a truncated call is recorded as a
@@ -505,24 +511,27 @@ node node_modules/@argszero/cordis-plugin-thinking-loop-guard/tools/analyze-sess
 ```
 
 ```text
-  #   turn/step   reasonChars  textChars  chunks  verdict             fired  repeatedRun  cycleSpan  reasonCycle  novelty  break
-   1  0/0                  64          0       0  reasoning-only                       0          0            0    1.000
-   2  0/1                  64          3       1  repeated-material   repeated-material            1          0            0    1.000
-   3  0/2                  82          2       1  progress                             1          0            0    0.667
+  #   turn/step   reasonChars  textChars  chunks  verdict             fired  repeatedRun  cycleSpan  reasonCycle  novelty  argChars  break
+   1  0/0                  87          0       0  reasoning-only                       0          0            0    1.000         0
+   2  0/1                  87         14       1  repeated-material   repeated-material            1          0            0    1.000         0
+   3  0/2                  96          2       1  progress                             1          0            0    1.000         0
+   4  0/3                  92          2       1  progress                             1          0            0    0.667         0
 
-stalled steps: 2/3  (over the 3 step(s) this tool could read — see coverage)  |  reactions: 1  |  steps that emitted text: 2
-intra-call repetition: 0 call(s) would be cut mid-stream (0 by identical chunks, maxRepeatedText = 60; 0 by a repeating cycle in the visible output, ...; 0 by a repeating cycle in the reasoning, ...; 0 by exhausted material in the reasoning, ...)
+stalled steps: 2/4  (over the 4 step(s) this tool could read — see coverage)  |  reactions: 1  |  steps that emitted text: 3
+intra-call repetition: 0 call(s) would be cut mid-stream (0 by identical chunks, maxRepeatedText = 60; 0 by a repeating cycle in the visible output, ...; 0 by a repeating cycle in the reasoning, ...; 0 by exhausted material in the reasoning, ...; 0 by repeated tool-call arguments, ...)
 ```
 
-The `repeatedRun` / `cycleSpan` / `reasonCycle` / `novelty` / `break` columns
-describe the intra-call rules: [identical deltas](#single-call-repetition-maxrepeatedtext),
+The `repeatedRun` / `cycleSpan` / `reasonCycle` / `novelty` / `argChars` /
+`break` columns describe the intra-call rules: [identical deltas](#single-call-repetition-maxrepeatedtext),
 [cycled visible output](#cycled-repetition-maxrepeatedcyclechars), [cycled
-reasoning](#reasoning-channel-repetition-maxrepeatedreasoningcyclechars) and
-[exhausted reasoning](#reasoning-that-has-run-out-of-material-minreasoningnoveltyratio).
+reasoning](#reasoning-channel-repetition-maxrepeatedreasoningcyclechars),
+[exhausted reasoning](#reasoning-that-has-run-out-of-material-minreasoningnoveltyratio)
+and [repeated tool-call arguments](#tool-call-arguments-maxrepeatedargumentcyclechars-maxtoolargumentchars),
+whose verdict also names the block that tripped and its argument size.
 `novelty` is the share of the call's sentence units that were new material, read
 at the moment the density rule would have fired and otherwise over the whole
 call, so a `1.000` on a call that says the same three sentences says "every unit
-was distinct" rather than "not measured" — the third call above repeats one of
+was distinct" rather than "not measured" — the fourth call above repeats one of
 its three sentences and reads `0.667`. Every
 rule the plugin ships is answered here in the same release, because a rule the
 plugin has and the tool does not would make the tool quietly wrong about the very
@@ -535,7 +544,9 @@ point: that failure is invisible to every per-call rule.
   `--threshold 2`, `--min-chars 512`, `--max-fires 4`,
   `--max-repeated-text 60`, `--max-repeated-cycle 64`,
   `--max-repeated-reasoning-cycle 64`, `--min-reasoning-sentence-chars 8`,
-  `--min-reasoning-sentences 64`, `--min-reasoning-novelty 0.05`. `--json`
+  `--min-reasoning-sentences 64`, `--min-reasoning-novelty 0.05`,
+  `--max-repeated-argument-cycle 64`, `--min-repeated-argument-cycle 256`,
+  `--max-tool-argument 0`. `--json`
   emits the raw per-step records.
 - It reads **all three** durable attempt formats: `assistant/chunk` (session
   format v1, dsh ≤ 0.1.2-rc.1), and from session format v2 (dsh ≥ 0.1.3-alpha.1,
@@ -575,6 +586,7 @@ point: that failure is invisible to every per-call rule.
 
 | Version | Change |
 |---|---|
+| 0.6.0 | **The offline analyzer answers for the tool-call argument channel, which `0.5.0` left out.** The analyzer's job is "would the installed guard have cut this call?", and its own header states the rule that keeps that true: every breaker the plugin ships is answered here in the same release. `0.5.0` added the argument breaker and did not add it here, so the tool printed `0 call(s) would be cut mid-stream` about the exact shape the release was built for — measured on a fixture of discussion #14925's five cycling fragments, `0.5.0`'s analyzer reports `wouldBreak false` while the shipped breaker trips `repeating-tool-arguments` on the same deltas. The tool now replays the **shipped `ToolArgumentBreaker`** in stream order over each call's argument deltas, per block index, and reports `argumentChars` plus the tripping block's index, tool name and size, so a cut in one of two parallel calls is attributable. The packed `tool-call-chunks` record carries no block index of its own, so its deltas are folded onto block 0 and the README says so rather than implying a precision the format does not have. `--max-repeated-argument-cycle`, `--min-repeated-argument-cycle` and `--max-tool-argument` match the other rules' flags. `test/analyzer-arguments.spec.mjs` holds six arms — the reported shape from both durable formats, the block index and tool name, a legitimate 14,000-character payload as the false-positive control, two parallel calls where only the stuck one trips, the budget rule reporting itself, and a **drift guard** that fails by name when the schema resolves a numeric threshold the tool does not carry, which is the check that would have caught this release. The first two arms fail on `0.5.0` on their own assertions. |
 | 0.5.0 | **Tool-call arguments get their own breaker** (discussion [#14925](https://github.com/deepseek-ai/deepseek-harness/discussions/14925)). One `generate_image` call streamed 44,791 argument deltas over nearly fifteen minutes, ~97% of them from five cycling fragments, and never formed JSON; the breakers above read visible text and reasoning only, so `tool-call-delta` reached none of them, and the per-call detector judges a call only after it ends — which this one never did. `maxRepeatedArgumentCycleChars` (default `64`, floor `256`) runs the periodic-tail scan on a call's accumulated arguments, keyed by block index so parallel calls are judged separately; `maxToolArgumentChars` (default `0`, off) is a flat cumulative budget for deployments that prefer a size bound. Both route into the existing terminal `REPETITIVE_OUTPUT` finish and name the tool, and the cut is safe for dispatch because the loop reads assembled blocks only when the finish is not an error. `test/tool-argument-breaker.spec.mjs` fails on `0.4.2` on its own assertions — the reported shape not cut, and the tool not named. |
 | 0.4.2 | **A short call that produced output now ends the stalled run instead of being skipped** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4), amplifier 1). The entry point checked `minReasoningChars` before it looked at `hasOutput`, so a call under the floor returned early and neither counted nor reset — and the floor is 2,048, which real answers sit under: the report's own session had a normal answer at 2,026 characters. Two stalls before it and one after made three, and the guard steered at a point where the user was waiting for a decision. The output signal does not need the material floor: a call that emitted visible text or a tool call is progress by the same rule the `reasoning-only` branch uses (`!hasOutput`), so it now clears the counter. A short **reasoning-only** burst still neither counts nor resets, which is what the floor is for — its material is too thin to judge for repetition. The practical difference is that the count is now consecutive by construction: the same three-stall run separated by an answer no longer fires, and it does fire again once three stalled calls actually follow each other. `test/detection.spec.mjs` states both halves — the reasoning-only burst that must hold the run, and the answer that must end it — and the second fails on `0.4.1` on its own assertion, with no missing symbol to blame. The offline analyzer needed no change: it calls the same `observe`. |
 | 0.4.1 | **Admits the `0.2.2` and `0.2.3` lines, which the shipped range refused, and the cordis build the newest of them installs.** `dsh`'s own `next` tag is `0.2.2-rc.5` and its `alpha` tag `0.2.3-alpha.2`, so every default install resolved into an `ERESOLVE`: the range ended at `>=0.2.1-alpha.1 <0.3.0-0`, whose comparators name no `0.2.2` tuple, so under npm's reading both lines were refused. `@deepseek-ai/cordis` was worse and older: `^4.0.2` refuses `4.2.0-alpha.1` under both readings and `4.0.5-alpha.1` under npm's — the builds `0.2.3-alpha.2` and `0.2.1-alpha.1` respectively install. The last segment becomes three (`<0.2.2-0`, then `0.2.2-rc.1`–`0.2.3`, then `0.2.3-alpha.1`–`0.3.0-0`) and cordis gets four, so both readings admit the same set again; `0.2.2-alpha.2`/`alpha.3` stay out because nothing was run against them. Fixing the instrument came first and is part of the release: the probe pinned each line's peers off that line's own `dsh-agent` alone, and from `0.2.2-rc.5` on `@deepseek-ai/dsh-llm` declares a peer of its own, `@deepseek-ai/dsh-error`, which `dsh-agent` never names — so the probe's tree was missing that package and the suite died with `ERR_MODULE_NOT_FOUND` before a single test ran, which reads as "the line is broken" when it is the probe that left a package out. `linePeers` now closes over whichever package declares a peer, transitively. `npm run test:probe-lines` then re-measured **every** admitted line — thirty-two, including the twelve versions published since the record was frozen on 2026-10-18 — and all pass: the fifteen lines through `0.2.0-rc.2` report 141 tests, the seventeen from `0.2.1-alpha.1` on 140 plus the one grammar arm those lines must skip. `test/peer-range.spec.mjs` gains the same computed-admission check for cordis that the dsh pair already had, and `test/peer-lines.mjs` carries a frozen cordis list beside the dsh one. |
