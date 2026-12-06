@@ -73,7 +73,8 @@
  * offered, because the breaker fires with the call's text block still open and
  * the invariant admits only `error`/`aborted` finishes in that state — measured,
  * not assumed. `breakCorrection` steers the agent so the resumed turn is told
- * what happened. Deliberately **no model fallback and no automatic retry**: a
+ * what happened — held back while the session is waiting on a human, and
+ * delivered when the answer lands (`deferWhileAwaitingHuman`). Deliberately **no model fallback and no automatic retry**: a
  * degenerate model must not be silently re-billed.
  *
  * ## Cycled repetition (discussion #7043, v0.1.8)
@@ -160,6 +161,9 @@
  *  - `options.sessionId` → `ctx.agents.get(sessionId)` yields the live `Agent`.
  *  - `agent.steer(message)`, `agent.inject(message)`, and `agent.cancel(cause)`
  *    are public methods; a listener can react but not veto an in-flight step.
+ *  - `session/event` delivers `(session, event)` with `event.type`/`event.data`,
+ *    which is how an open approval prompt and an unanswered question are
+ *    observable without injecting an interaction service.
  *  - `agent.cancel` takes the **closed** `AgentCancelCause` union. Anything else
  *    (a bare string, a custom `kind`) makes the loop's `abortedCancelCause`
  *    `assertNever` throw inside the turn's `catch`, which leaves `turnEnds` null
@@ -230,6 +234,27 @@ export interface Config {
      * sends a steering message, `cancel` hard-aborts the turn. Default `steer`.
      */
     escalate?: 'warn' | 'steer' | 'cancel';
+    /**
+     * Hold the reaction back while this session is waiting on a human. With an
+     * approval prompt open, or an `ask_user_question` call not yet answered, a
+     * `warn`/`steer` notice is queued and delivered as soon as the answer lands,
+     * and a `cancel` is withheld outright — interrupting a turn that is paused for
+     * a human answers nothing, and the abort can take the prompt down with it.
+     *
+     * The mid-stream break is exempt: ending one runaway call speaks to nobody,
+     * and the terminal `finish` chunk is stream grammar rather than a message.
+     * Only the correction is deferred.
+     *
+     * Both wait signals are read off `session/event`, not off an interaction
+     * service this plugin does not inject: `approval/asked`→`approval/decided` is
+     * a pair the approval service writes inside one open turn, and an
+     * `ask_user_question` `tool/call` with no `tool/result` yet is an outstanding
+     * question — exact in `tool-ask-user`'s default `legacy` mode, where the call
+     * returns only after the human answers. In `timed` mode that tool
+     * acknowledges immediately and the answer arrives later, so the guard cannot
+     * see it; the README states that boundary. Default `true`.
+     */
+    deferWhileAwaitingHuman?: boolean;
     /**
      * How many times one agent may be reacted to before the guard stops
      * re-firing. A single intervention often does not break a strong loop, so the

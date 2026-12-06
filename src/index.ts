@@ -73,7 +73,8 @@
  * offered, because the breaker fires with the call's text block still open and
  * the invariant admits only `error`/`aborted` finishes in that state — measured,
  * not assumed. `breakCorrection` steers the agent so the resumed turn is told
- * what happened. Deliberately **no model fallback and no automatic retry**: a
+ * what happened — held back while the session is waiting on a human, and
+ * delivered when the answer lands (`deferWhileAwaitingHuman`). Deliberately **no model fallback and no automatic retry**: a
  * degenerate model must not be silently re-billed.
  *
  * ## Cycled repetition (discussion #7043, v0.1.8)
@@ -160,6 +161,9 @@
  *  - `options.sessionId` → `ctx.agents.get(sessionId)` yields the live `Agent`.
  *  - `agent.steer(message)`, `agent.inject(message)`, and `agent.cancel(cause)`
  *    are public methods; a listener can react but not veto an in-flight step.
+ *  - `session/event` delivers `(session, event)` with `event.type`/`event.data`,
+ *    which is how an open approval prompt and an unanswered question are
+ *    observable without injecting an interaction service.
  *  - `agent.cancel` takes the **closed** `AgentCancelCause` union. Anything else
  *    (a bare string, a custom `kind`) makes the loop's `abortedCancelCause`
  *    `assertNever` throw inside the turn's `catch`, which leaves `turnEnds` null
@@ -201,6 +205,58 @@ type UserMessage = ReturnType<typeof createUserMessage>
 /** The agent's public methods the guard reacts with. */
 type GuardableAgent = Pick<Agent, 'inject' | 'steer' | 'cancel'>
 
+/**
+ * Why the session id is threaded rather than read off the agent.
+ *
+ * `Agent.sessionId` exists in dsh's current source, but not in every published
+ * line this plugin claims: the peer range starts at 0.1.2-rc.1, and the
+ * installed 0.2.0-rc.2 types carry `session`/`dispose` and no `sessionId` at
+ * all (TS2344, measured here). `options.sessionId` on the `llm/stream` request
+ * is carried by every one of those lines — the listener already refuses to run
+ * without it — so the request is the identity to key on.
+ */
+
+/** The tool `tool-ask-user` registers; a call to it with no result is an open question. */
+const ASK_USER_TOOL = 'ask_user_question'
+
+/** The session fields this guard reads off a `session/event` dispatch. */
+interface SessionFacts {
+  readonly id: string
+}
+
+/** The event fields it reads; `data` stays `unknown` until a field is validated. */
+interface SessionFactEvent {
+  readonly type: string
+  readonly data?: unknown
+}
+
+/**
+ * One session's wait on a human.
+ *
+ * `pending` holds one key per open prompt: `approval:<id>` for a permission
+ * question, `question:<callId>` for an outstanding `ask_user_question` call.
+ * A key is added and removed by the same durable event pair, so a count of zero
+ * means the human has answered.
+ */
+interface HumanWait {
+  readonly pending: Set<string>
+  /**
+   * The notice this wait held back, with the agent it was written for. The
+   * newest wins: every notice here describes the same loop, so delivering a
+   * burst of them after the answer would be noise. Carrying the agent is what
+   * lets the delivery skip a lookup — the session may be gone by then, and a
+   * `steer` aimed at a re-created agent would wake a turn that never looped.
+   */
+  held: { readonly escalate: 'warn' | 'steer'; readonly text: string; readonly agent: GuardableAgent } | undefined
+}
+
+/** Read one string field out of an event payload that arrives untyped here. */
+function eventField(data: unknown, key: string): string | undefined {
+  if (typeof data !== 'object' || data === null) return undefined
+  const value = (data as Record<string, unknown>)[key]
+  return typeof value === 'string' ? value : undefined
+}
+
 /** Plugin configuration. */
 export interface Config {
   /**
@@ -236,6 +292,27 @@ export interface Config {
    * sends a steering message, `cancel` hard-aborts the turn. Default `steer`.
    */
   escalate?: 'warn' | 'steer' | 'cancel'
+  /**
+   * Hold the reaction back while this session is waiting on a human. With an
+   * approval prompt open, or an `ask_user_question` call not yet answered, a
+   * `warn`/`steer` notice is queued and delivered as soon as the answer lands,
+   * and a `cancel` is withheld outright — interrupting a turn that is paused for
+   * a human answers nothing, and the abort can take the prompt down with it.
+   *
+   * The mid-stream break is exempt: ending one runaway call speaks to nobody,
+   * and the terminal `finish` chunk is stream grammar rather than a message.
+   * Only the correction is deferred.
+   *
+   * Both wait signals are read off `session/event`, not off an interaction
+   * service this plugin does not inject: `approval/asked`→`approval/decided` is
+   * a pair the approval service writes inside one open turn, and an
+   * `ask_user_question` `tool/call` with no `tool/result` yet is an outstanding
+   * question — exact in `tool-ask-user`'s default `legacy` mode, where the call
+   * returns only after the human answers. In `timed` mode that tool
+   * acknowledges immediately and the answer arrives later, so the guard cannot
+   * see it; the README states that boundary. Default `true`.
+   */
+  deferWhileAwaitingHuman?: boolean
   /**
    * How many times one agent may be reacted to before the guard stops
    * re-firing. A single intervention often does not break a strong loop, so the
@@ -408,6 +485,7 @@ export const Config: z<Config> = z.object({
   repeatRatio: z.number().min(0).max(1).default(0),
   similarityThreshold: z.number().min(0).max(1).default(0.8),
   escalate: z.union(['warn', 'steer', 'cancel']).default('steer'),
+  deferWhileAwaitingHuman: z.boolean().default(true),
   maxFires: z.number().min(1).default(4),
   cancelCause: z.string().default('thinking-loop'),
   maxRepeatedText: z.number().step(1).min(0).default(60),
@@ -1282,16 +1360,153 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
     return detector
   }
 
-  function react(agent: GuardableAgent, reason: StallReason): void {
+  /**
+   * Per-session evidence that a human is being waited on, plus the notice held
+   * back because of it. Keyed by the agent's own session id and dropped on
+   * disposal, so a long-lived process does not keep sessions nobody is driving.
+   */
+  const humanWaits = new Map<string, HumanWait>()
+
+  function waitFor(sessionId: string): HumanWait {
+    let wait = humanWaits.get(sessionId)
+    if (wait === undefined) {
+      wait = { pending: new Set<string>(), held: undefined }
+      humanWaits.set(sessionId, wait)
+    }
+    return wait
+  }
+
+  /**
+   * Whether this reaction must not be delivered now.
+   *
+   * `false` is the ordinary answer and the caller proceeds unchanged. When a
+   * human is being waited on, a `warn`/`steer` notice is held for delivery once
+   * the answer lands, and a `cancel` is withheld: the caller returns without
+   * acting, and the loop's own turn end closes the step.
+   */
+  function holdForHuman(
+    agent: GuardableAgent,
+    sessionId: string,
+    escalate: 'warn' | 'steer' | 'cancel',
+    text: string,
+  ): boolean {
+    if (!config.deferWhileAwaitingHuman) return false
+    const wait = humanWaits.get(sessionId)
+    if (wait === undefined || wait.pending.size === 0) return false
+    if (escalate === 'cancel') {
+      ctx.logger.warn(`thinking-loop-guard: ${wait.pending.size} prompt(s) open on this session; withholding the cancel`)
+      return true
+    }
+    wait.held = { escalate, text, agent }
+    ctx.logger.debug(`thinking-loop-guard: ${wait.pending.size} prompt(s) open on this session; holding the ${escalate} notice`)
+    return true
+  }
+
+  /**
+   * Deliver what a wait held back, once nothing is pending.
+   *
+   * Nothing is delivered while any prompt is still open. The notice goes to the
+   * agent that produced it, and a listener that throws here is contained by the
+   * session's own dispatch (`invokeContainedSessionObservers`), so a disposed
+   * agent cannot turn a late answer into a failed turn.
+   */
+  function releaseIfAnswered(wait: HumanWait, sessionId: string): void {
+    if (wait.pending.size !== 0) return
+    const held = wait.held
+    if (held === undefined) return
+    wait.held = undefined
+    const notice = message(held.text, 'notice')
+    if (held.escalate === 'warn') held.agent.inject(notice)
+    else held.agent.steer(notice)
+    ctx.logger.debug(`thinking-loop-guard: released the held ${held.escalate} notice on "${sessionId}"`)
+  }
+
+  /**
+   * Fold `session/event` into the "is a human being waited on" answer.
+   *
+   * Two independent signals, both read off the durable log rather than off an
+   * interaction service this plugin does not inject:
+   *
+   *  - `approval/asked` → `approval/decided`, a pair the approval service writes
+   *    inside one open turn (`packages/interaction/user-approval/src/index.ts`
+   *    throws rather than write the pair outside one);
+   *  - an `ask_user_question` `tool/call` whose `tool/result` has not landed.
+   *    The result carries its identity inside the tool-result message
+   *    (`packages/core/agent-loop/src/tool-calls.ts` → `createToolResultMessage`),
+   *    not on the event itself.
+   */
+  function observeAwaitingHuman(session: SessionFacts, event: SessionFactEvent): void {
+    if (!config.deferWhileAwaitingHuman) return
+    const wait = waitFor(session.id)
+    switch (event.type) {
+      case 'approval/asked': {
+        const id = eventField(event.data, 'id')
+        if (id !== undefined) wait.pending.add(`approval:${id}`)
+        return
+      }
+      case 'approval/decided': {
+        const id = eventField(event.data, 'id')
+        if (id === undefined) return
+        wait.pending.delete(`approval:${id}`)
+        releaseIfAnswered(wait, session.id)
+        return
+      }
+      case 'tool/call': {
+        if (eventField(event.data, 'name') !== ASK_USER_TOOL) return
+        const callId = eventField(event.data, 'callId')
+        if (callId !== undefined) wait.pending.add(`question:${callId}`)
+        return
+      }
+      case 'tool/result': {
+        if (typeof event.data !== 'object' || event.data === null) return
+        const callId = eventField((event.data as Record<string, unknown>).message, 'callId')
+        if (callId === undefined) return
+        wait.pending.delete(`question:${callId}`)
+        releaseIfAnswered(wait, session.id)
+        return
+      }
+      case 'turn/end': {
+        // The approval pair is turn-enclosed, so a turn boundary voids a prompt
+        // that never got its `approval/decided` — a cancelled step, a crashed
+        // interaction, a human who closed the window. Without this sweep one
+        // abandoned prompt would mute the guard for the rest of the session.
+        wait.pending.clear()
+        releaseIfAnswered(wait, session.id)
+        return
+      }
+      default:
+        return
+    }
+  }
+
+  // `session/event` is declared by `@deepseek-ai/dsh-session`, which this plugin
+  // deliberately does not depend on: adding it would put every published dsh
+  // line back through the peer probe for one listener that binds by NAME at
+  // runtime. The shape is narrowed above and every field re-validated, so a line
+  // that never emits these events simply never defers.
+  const sessionFeed = ctx as unknown as {
+    on(
+      name: 'session/event' | 'session/disposed',
+      listener: (session: SessionFacts, event: SessionFactEvent) => void,
+    ): () => void
+  }
+  sessionFeed.on('session/event', observeAwaitingHuman)
+  sessionFeed.on('session/disposed', (session) => { humanWaits.delete(session.id) })
+
+  function react(agent: GuardableAgent, reason: StallReason, sessionId: string): void {
     switch (config.escalate) {
-      case 'warn':
-        agent.inject(message(reactionMessage('warn', reason), 'notice'))
+      case 'warn': {
+        const text = reactionMessage('warn', reason)
+        if (!holdForHuman(agent, sessionId, 'warn', text)) agent.inject(message(text, 'notice'))
         return
-      case 'steer':
-        agent.steer(message(reactionMessage('steer', reason), 'notice'))
+      }
+      case 'steer': {
+        const text = reactionMessage('steer', reason)
+        if (!holdForHuman(agent, sessionId, 'steer', text)) agent.steer(message(text, 'notice'))
         return
+      }
       case 'cancel':
-        agent.cancel(cancelCauseFor(config))
+        if (!holdForHuman(agent, sessionId, 'cancel', '')) agent.cancel(cancelCauseFor(config))
         return
     }
   }
@@ -1327,6 +1542,7 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
    */
   function breakStream(
     agent: GuardableAgent,
+    sessionId: string,
     chars: number,
     rule: BreakRule,
     toolName?: string,
@@ -1341,20 +1557,22 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
       : `the model repeated the same ${channel} for ${chars} characters in one call${named}`
     ctx.logger.warn(`thinking-loop-guard: breaking a repetitive stream (${chars} chars, one call, rule: ${rule}${named})`)
     if (config.breakCorrection) {
-      agent.steer(message(
-        rule === 'tool-argument-budget'
-          ? `Your arguments${named} ran past the configured ${config.maxToolArgumentChars}-character limit in one `
-            + 'call, so the response was cut off mid-stream and that tool call was not executed. Split the work '
-            + 'into smaller calls, or send fewer arguments.'
-          : toolArguments
-            ? `Your arguments${named} had repeated themselves for ${chars} characters without progressing, so the `
-              + 'response was cut off mid-stream and that tool call was not executed. Do not resend it: emit the '
-              + 'arguments once, in one call, or explain what is blocking you.'
-            : `Your ${channel} had repeated itself for ${chars} characters without progressing, so the response was `
-              + 'cut off mid-stream. Do not resume the repetition: state the conclusion once, briefly, and then '
-              + 'either call a tool or finish the answer.',
-        'notice',
-      ))
+      const correction = rule === 'tool-argument-budget'
+        ? `Your arguments${named} ran past the configured ${config.maxToolArgumentChars}-character limit in one `
+          + 'call, so the response was cut off mid-stream and that tool call was not executed. Split the work '
+          + 'into smaller calls, or send fewer arguments.'
+        : toolArguments
+          ? `Your arguments${named} had repeated themselves for ${chars} characters without progressing, so the `
+            + 'response was cut off mid-stream and that tool call was not executed. Do not resend it: emit the '
+            + 'arguments once, in one call, or explain what is blocking you.'
+          : `Your ${channel} had repeated itself for ${chars} characters without progressing, so the response was `
+            + 'cut off mid-stream. Do not resume the repetition: state the conclusion once, briefly, and then '
+            + 'either call a tool or finish the answer.'
+      // The break itself always proceeds — it ends one runaway call, and the
+      // terminal `finish` below is stream grammar rather than a message to the
+      // model. Only the correction is deferred, because a human is being waited
+      // on and a notice delivered into that wait preempts the prompt.
+      if (!holdForHuman(agent, sessionId, 'steer', correction)) agent.steer(message(correction, 'notice'))
     }
     const failure: LlmFailure = { message: `Repetitive output aborted: ${detail}.`, code: config.breakCode }
     return { type: 'finish', reason: { kind: 'error', failure } }
@@ -1368,6 +1586,9 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
     // non-agent streaming (tool streams, assistant replay, etc.).
     if (!isAgentLoopRequest(options)) return next()
     if (options.sessionId === undefined) return next()
+    // Captured, not re-read: the id is read inside the generator below, where
+    // the narrowing above no longer applies.
+    const sessionId: string = options.sessionId
     const agent = ctx.agents.get(options.sessionId)
     if (agent === undefined) return next()
     const detector = detectorFor(agent)
@@ -1390,11 +1611,11 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
         // finish, and its breaker already reacted.
         if (chunk.type === 'text-delta' && textBreaker.push(chunk.text)) {
           // `return` here ends the generator — this is not the C# `yield break`.
-          yield breakStream(agent, textBreaker.emittedChars, textBreaker.trippedBy ?? 'identical-chunks')
+          yield breakStream(agent, sessionId, textBreaker.emittedChars, textBreaker.trippedBy ?? 'identical-chunks')
           return
         }
         if (chunk.type === 'reasoning-delta' && reasoningBreaker.push(chunk.text)) {
-          yield breakStream(agent, reasoningBreaker.emittedChars, reasoningBreaker.trippedBy ?? 'repeating-reasoning')
+          yield breakStream(agent, sessionId, reasoningBreaker.emittedChars, reasoningBreaker.trippedBy ?? 'repeating-reasoning')
           return
         }
         // Tool arguments get the same treatment (discussion #14925). The cut is
@@ -1404,7 +1625,7 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
         if (chunk.type === 'tool-call-delta') {
           const trip = toolBreaker.push(chunk)
           if (trip !== undefined) {
-            yield breakStream(agent, trip.chars, trip.rule, trip.name)
+            yield breakStream(agent, sessionId, trip.chars, trip.rule, trip.name)
             return
           }
         }
@@ -1414,7 +1635,7 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
       const reason = detector.observe({ hasOutput, reasoning })
       if (reason !== undefined) ctx.logger.debug(`thinking-loop-guard: stalled call (${reason})`)
       const fire = detector.takeFire()
-      if (fire !== undefined) react(agent, fire)
+      if (fire !== undefined) react(agent, fire, sessionId)
     })()
   })
 }

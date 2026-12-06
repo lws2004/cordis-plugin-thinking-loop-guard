@@ -68,6 +68,9 @@ When the threshold is crossed, it escalates:
    steering message into the next step boundary;
 3. `escalate: 'cancel'` → `agent.cancel(cause)` hard-aborts the active turn.
 
+All three hold back while the session is waiting on a human — see
+[Waiting on a human](#waiting-on-a-human).
+
 `agent.steer()`, `agent.inject()`, and `agent.cancel()` are all public methods on
 the live `Agent`. A listener can react but cannot veto/rewrite an in-flight step;
 steer and cancel are sufficient to break the loop.
@@ -147,7 +150,9 @@ stream from inside the wrapper:
   fails the step through the loop's normal error path and reaches the
   `agent/request-error` waterfall, where a retry policy can act on the code;
 - a steering correction is queued first, so the resumed turn is told what
-  happened instead of silently continuing.
+  happened instead of silently continuing — and, since `0.7.0`, held back
+  while the session is waiting on a human
+  ([Waiting on a human](#waiting-on-a-human)).
 
 Two facts make this expressible from a plugin, both verified against the sources
 and re-checked by running the wrapper's own output through the shipped
@@ -396,6 +401,46 @@ and not yet received; a threshold picked without it would be a guess.
 carries generated documents whose lines repeat (the JSON dump above is exactly
 that), so its repetition rules stay the two exact-period ones.
 
+## Waiting on a human
+
+A correction delivered while the session is paused for a person answers nobody: it
+preempts the question on screen, and in the `cancel` setting it can abort the very
+step the prompt belongs to. Issue
+[#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4) asked
+for the guard to stand down in that window; since `0.7.0` it does, by default
+(`deferWhileAwaitingHuman`).
+
+Two things count as waiting on a human, and both are read from the session log
+rather than from an interaction service this plugin does not inject:
+
+| signal | opens the wait | closes it |
+|---|---|---|
+| a permission prompt | `approval/asked` | `approval/decided` |
+| a question to the user | an `ask_user_question` `tool/call` | that call's `tool/result` |
+
+While at least one is open:
+
+- **a `warn`/`steer` notice is held.** The newest wins — every notice here is
+  about the same loop — and it is delivered to the agent that produced it as soon
+  as the last prompt closes, so the resumed turn is still told.
+- **a `cancel` is withheld, not replayed.** Aborting a paused turn answers
+  nothing, and delivering that abort after the human unblocked the turn would be
+  worse. The guard re-fires on the following calls if the loop is real.
+- **a mid-stream break still happens.** Ending one runaway call speaks to nobody,
+  and its terminal `finish` chunk is stream grammar rather than a message.
+
+`turn/end` closes every open wait. The approval pair is written inside one turn,
+so a prompt that never got its `approval/decided` — a cancelled step, a window the
+human closed — would otherwise mute the guard for the rest of the session.
+
+**Boundary:** the question signal is exact in `tool-ask-user`'s default `legacy`
+mode, where the call returns only after the human answers. In `timed` mode that
+tool acknowledges at once and the answer arrives later, so the guard cannot see
+the wait and reacts exactly as it did before `0.7.0`. A permission prompt is
+unaffected by that mode and is always observed.
+
+Set `deferWhileAwaitingHuman: false` to restore the unconditional reaction.
+
 ## Install
 
 ```sh
@@ -428,6 +473,8 @@ interface Config {
   similarityThreshold?: number
   /** Action on a threshold crossing: 'warn' | 'steer' (default) | 'cancel'. */
   escalate?: 'warn' | 'steer' | 'cancel'
+  /** Hold the reaction while a human is being waited on, releasing a held notice when the answer lands. Default true. */
+  deferWhileAwaitingHuman?: boolean
   /** How many times one agent may be reacted to before the guard stops re-firing. Default 4. */
   maxFires?: number
   /** Cancel cause *reason* when escalate is 'cancel'. Default 'thinking-loop'. */
@@ -586,6 +633,7 @@ point: that failure is invisible to every per-call rule.
 
 | Version | Change |
 |---|---|
+| 0.7.0 | **A reaction no longer talks over a question the agent is waiting on** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4), the reporter's second request). The correction is delivered into a turn that is paused for a person, which preempts the prompt on screen, and an `escalate: 'cancel'` can abort the step that prompt belongs to. The wait is observable without injecting an interaction service: `approval/asked`→`approval/decided` is an audit pair the approval service writes inside one open turn, and an `ask_user_question` `tool/call` with no `tool/result` yet is an outstanding question in that tool's default `legacy` mode. A new `session/event` listener folds both into a per-session wait; while any prompt is open a `warn`/`steer` notice is held and delivered to its own agent once the last answer lands (newest wins), and a `cancel` is withheld rather than replayed. The mid-stream break and its terminal `finish` are untouched — ending one runaway call speaks to nobody. `turn/end` closes every open wait, so a prompt that never got its decision cannot mute the guard for the rest of the session. `deferWhileAwaitingHuman` (default `true`) is the opt-out. The listener binds `session/event` by name with a narrowed structural shape rather than adding `@deepseek-ai/dsh-session` to the peer matrix, which would put all thirty-two admitted lines back through the probe; a line that never emits these events simply never defers. `test/awaiting-human.spec.mjs` holds eight arms — the control that still steers, both prompt kinds holding and releasing, an ordinary tool call holding nothing, two prompts releasing only on the last answer, the withheld cancel plus its resumption, the `turn/end` sweep, and the opt-out — and the six behaviour arms fail on `0.6.0` on their own assertions. |
 | 0.6.0 | **The offline analyzer answers for the tool-call argument channel, which `0.5.0` left out.** The analyzer's job is "would the installed guard have cut this call?", and its own header states the rule that keeps that true: every breaker the plugin ships is answered here in the same release. `0.5.0` added the argument breaker and did not add it here, so the tool printed `0 call(s) would be cut mid-stream` about the exact shape the release was built for — measured on a fixture of discussion #14925's five cycling fragments, `0.5.0`'s analyzer reports `wouldBreak false` while the shipped breaker trips `repeating-tool-arguments` on the same deltas. The tool now replays the **shipped `ToolArgumentBreaker`** in stream order over each call's argument deltas, per block index, and reports `argumentChars` plus the tripping block's index, tool name and size, so a cut in one of two parallel calls is attributable. The packed `tool-call-chunks` record carries no block index of its own, so its deltas are folded onto block 0 and the README says so rather than implying a precision the format does not have. `--max-repeated-argument-cycle`, `--min-repeated-argument-cycle` and `--max-tool-argument` match the other rules' flags. `test/analyzer-arguments.spec.mjs` holds six arms — the reported shape from both durable formats, the block index and tool name, a legitimate 14,000-character payload as the false-positive control, two parallel calls where only the stuck one trips, the budget rule reporting itself, and a **drift guard** that fails by name when the schema resolves a numeric threshold the tool does not carry, which is the check that would have caught this release. The first two arms fail on `0.5.0` on their own assertions. |
 | 0.5.0 | **Tool-call arguments get their own breaker** (discussion [#14925](https://github.com/deepseek-ai/deepseek-harness/discussions/14925)). One `generate_image` call streamed 44,791 argument deltas over nearly fifteen minutes, ~97% of them from five cycling fragments, and never formed JSON; the breakers above read visible text and reasoning only, so `tool-call-delta` reached none of them, and the per-call detector judges a call only after it ends — which this one never did. `maxRepeatedArgumentCycleChars` (default `64`, floor `256`) runs the periodic-tail scan on a call's accumulated arguments, keyed by block index so parallel calls are judged separately; `maxToolArgumentChars` (default `0`, off) is a flat cumulative budget for deployments that prefer a size bound. Both route into the existing terminal `REPETITIVE_OUTPUT` finish and name the tool, and the cut is safe for dispatch because the loop reads assembled blocks only when the finish is not an error. `test/tool-argument-breaker.spec.mjs` fails on `0.4.2` on its own assertions — the reported shape not cut, and the tool not named. |
 | 0.4.2 | **A short call that produced output now ends the stalled run instead of being skipped** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4), amplifier 1). The entry point checked `minReasoningChars` before it looked at `hasOutput`, so a call under the floor returned early and neither counted nor reset — and the floor is 2,048, which real answers sit under: the report's own session had a normal answer at 2,026 characters. Two stalls before it and one after made three, and the guard steered at a point where the user was waiting for a decision. The output signal does not need the material floor: a call that emitted visible text or a tool call is progress by the same rule the `reasoning-only` branch uses (`!hasOutput`), so it now clears the counter. A short **reasoning-only** burst still neither counts nor resets, which is what the floor is for — its material is too thin to judge for repetition. The practical difference is that the count is now consecutive by construction: the same three-stall run separated by an answer no longer fires, and it does fire again once three stalled calls actually follow each other. `test/detection.spec.mjs` states both halves — the reasoning-only burst that must hold the run, and the answer that must end it — and the second fails on `0.4.1` on its own assertion, with no missing symbol to blame. The offline analyzer needed no change: it calls the same `observe`. |
@@ -619,9 +667,13 @@ point: that failure is invisible to every per-call rule.
   kept by hand: `npm run test:probe-lines` installs each line into its own tree
   and runs it, and `test/peer-lines.mjs` is the record both it and the range test
   read.
-- The suite reports **141 tests** on the fifteen lines through `0.2.0-rc.2`, and
-  **140 passing plus one skipped** on each of the seventeen lines from
-  `0.2.1-alpha.1` on. The skipped
+- As of `0.7.0` the suite reports **150 tests** on the fifteen lines through
+  `0.2.0-rc.2`, and **149 passing plus one skipped** on each of the seventeen
+  lines from `0.2.1-alpha.1` on. Those two figures move whenever an arm is
+  added; `npm run test:probe-lines` is what produces them, and it runs every
+  spec file that exercises the plugin, including this release's
+  `test/awaiting-human.spec.mjs`, so a new arm is measured on all thirty-two
+  lines rather than in one of them. The skipped
   arm is the one that holds this plugin's frozen stream-grammar transcription to
   the *shipped* validator: upstream deleted that module on 2026-09-30
   (`f028f25667`, "remove runtime invariant plugins"), so from `0.2.1-alpha.1` on
