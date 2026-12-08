@@ -61,13 +61,15 @@ so the guard works on the widely-installed 0.1.2-rc.1 as well as current master
 - a call that is **only** `reasoning-delta`, and at least `minReasoningChars`
   long, counts toward `maxThinkingSteps`.
 
-When the threshold is crossed (or the reasoning text shows an unambiguous
-low-entropy repetition, i.e. `repeatRatio`), it escalates:
+When the threshold is crossed, it escalates:
 
 1. `escalate: 'warn'` → `agent.inject(...)` a notice into the next pre-step;
 2. `escalate: 'steer'` (default) → `agent.steer(...)` a "stop deliberating and act"
    steering message into the next step boundary;
 3. `escalate: 'cancel'` → `agent.cancel(cause)` hard-aborts the active turn.
+
+All three hold back while the session is waiting on a human — see
+[Waiting on a human](#waiting-on-a-human).
 
 `agent.steer()`, `agent.inject()`, and `agent.cancel()` are all public methods on
 the live `Agent`. A listener can react but cannot veto/rewrite an in-flight step;
@@ -80,6 +82,54 @@ steer and cancel are sufficient to break the loop.
 configured `cancelCause` string is the member's `reason`, not a bare cause, and
 the config surface is unchanged by that. See [Notes](#notes) for why the object
 matters.
+
+## Single-call low-entropy repetition (off by default since v0.4.0)
+
+`repeatRatio` is the oldest content signal the guard has: the share of one call's
+4-character windows that already appeared earlier in the same call. Since v0.4.0
+it is **off by default** — `repeatRatio: 0`, which disables it, the same
+convention `similarityThreshold` already used.
+
+The reason is a measurement, made for issue
+[#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4). A
+reporter was steered out of a turn that had just produced an ordinary table, and
+attributed it to the 4-character gram being "about two Chinese words". Run on the
+shipped function, whole call, at ~2,400 characters:
+
+| text | chars | `repeatRatio` |
+|---|---|---|
+| ordinary Chinese deliberation | 2,400 | 0.81 |
+| ordinary English prose | 2,400 | 0.82 |
+| eight sentences cycled (a real stall) | 2,400 | 0.90 |
+| legitimate log/table listing | 2,400 | 0.98 |
+| `好。执行。` repeated | 3,000 | 1.00 |
+
+English scores *higher* than Chinese, so a language-aware window would not have
+helped. What moves the number is **length**: the same coherent Chinese material
+measures 0.57 at 600 characters, 0.73 at 1,200, 0.78 at 1,800, 0.79 at 2,048 and
+0.81 at 2,400. Because `minReasoningChars` is 2,048, every call this arm is
+allowed to judge already sits in the range where ordinary prose scores 0.79–0.82
+— so the old default of 0.5 flagged prose in both scripts, and raising it does
+not fix that: 0.85 stops firing on prose but leaves the legitimate listing (0.98)
+only 0.02 from a real loop (1.00). The three shapes overlap, so no threshold on
+this statistic separates them.
+
+The rule is kept rather than deleted — it is exact for the shape it was built
+for, a single call cycling its own wording — and it is available on request:
+
+```ts
+ctx.plugin(thinkingLoopGuard, { repeatRatio: 0.9 })
+```
+
+Its notice also changed in the same release: it used to assert "a self-repeating
+reasoning loop", which the measure never established. It now states what was
+measured — an unusually high share of repeated wording inside a single call.
+
+**What actually detects a loop is the breakers documented further down** —
+`maxRepeatedText`, `maxRepeatedCycleChars`, `maxRepeatedReasoningCycleChars`,
+`maxRepeatedArgumentCycleChars` and `minReasoningNoveltyRatio` — which run
+mid-call and test exact shape (a repeated chunk, a repeating period, a collapsed
+sentence inventory) rather than a coverage ratio.
 
 ## Single-call repetition (`maxRepeatedText`)
 
@@ -100,7 +150,9 @@ stream from inside the wrapper:
   fails the step through the loop's normal error path and reaches the
   `agent/request-error` waterfall, where a retry policy can act on the code;
 - a steering correction is queued first, so the resumed turn is told what
-  happened instead of silently continuing.
+  happened instead of silently continuing — and, since `0.7.0`, held back
+  while the session is waiting on a human
+  ([Waiting on a human](#waiting-on-a-human)).
 
 Two facts make this expressible from a plugin, both verified against the sources
 and re-checked by running the wrapper's own output through the shipped
@@ -231,6 +283,51 @@ pro-tier model does not degrade in the same environment says the propensity is
 model- and tier-side, which is why this plugin deliberately offers no fallback
 model and no automatic retry.
 
+## Tool-call arguments (`maxRepeatedArgumentCycleChars`, `maxToolArgumentChars`)
+
+Every breaker above watches visible text or reasoning. The next report is the
+channel neither of them receives:
+
+> [discussion #14925](https://github.com/deepseek-ai/deepseek-harness/discussions/14925)
+> — Windows, `dsh 0.2.2-rc.5`, a `generate_image` call with image generation
+> enabled: **44,791 argument deltas over nearly fifteen minutes**, about 97% of
+> them drawn from the same five short fragments (`{"pro`, `mpt": "`, `a cat`,
+> `", "siz`, `e": 1}`). The arguments never formed valid JSON, the tool never
+> ran, and the turn ended only when the provider dropped the stream
+> (`PI_AI_ERROR`). Fifteen minutes of a session spent on a call that could not
+> produce anything.
+
+`tool-call-delta` carries neither visible text nor reasoning, so it reached no
+rule at all — and the per-call detector only judges a call once it ends, which
+this one never did. The gap was structural: a stream bleeding in the one channel
+nothing observed.
+
+`maxRepeatedArgumentCycleChars` (default `64`) applies the same periodic-tail
+scan to a call's accumulated arguments, per tool-call block: a tail repeating one
+period no longer than that, spanning at least `minRepeatedArgumentCycleChars`
+(default `256`), ends the stream with the same terminal `REPETITIVE_OUTPUT`
+finish and the same pre-queued correction. Blocks are keyed by their own index,
+so two parallel calls are judged separately — a stuck call is cut while its
+sibling keeps streaming.
+
+`maxToolArgumentChars` (default `0`, off) is the coarse alternative for a
+deployment that would rather bound the size than judge the shape: a flat
+cumulative budget for one call's arguments, in characters. Both rules name the
+tool in the notice and in the log line, because "a tool call was cut" is not
+enough to act on when several are in flight.
+
+The cycle rule is **on by default**, unlike the single-call `low-entropy` arm:
+its verdict is exact periodicity, measured at **0** on every legitimate
+generated document in the calibration set, so it does not need the opt-in that
+statistic did. Set `maxRepeatedArgumentCycleChars: 0` to switch it off and keep
+only an explicit budget, or set both to `0` to leave the channel unobserved.
+
+Cutting a call mid-arguments is safe for what runs next: the loop reads the
+assembled blocks only when the finish is **not** an error
+(`packages/core/agent-loop/src/agent.ts`), so a truncated call is recorded as a
+failed attempt and never dispatched. The half-formed call stays in the session
+log; it does not execute.
+
 ## Reasoning that has run out of material (`minReasoningNoveltyRatio`)
 
 Every rule above measures a **shape**: is the tail periodic, is the call silent,
@@ -304,6 +401,46 @@ and not yet received; a threshold picked without it would be a guess.
 carries generated documents whose lines repeat (the JSON dump above is exactly
 that), so its repetition rules stay the two exact-period ones.
 
+## Waiting on a human
+
+A correction delivered while the session is paused for a person answers nobody: it
+preempts the question on screen, and in the `cancel` setting it can abort the very
+step the prompt belongs to. Issue
+[#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4) asked
+for the guard to stand down in that window; since `0.7.0` it does, by default
+(`deferWhileAwaitingHuman`).
+
+Two things count as waiting on a human, and both are read from the session log
+rather than from an interaction service this plugin does not inject:
+
+| signal | opens the wait | closes it |
+|---|---|---|
+| a permission prompt | `approval/asked` | `approval/decided` |
+| a question to the user | an `ask_user_question` `tool/call` | that call's `tool/result` |
+
+While at least one is open:
+
+- **a `warn`/`steer` notice is held.** The newest wins — every notice here is
+  about the same loop — and it is delivered to the agent that produced it as soon
+  as the last prompt closes, so the resumed turn is still told.
+- **a `cancel` is withheld, not replayed.** Aborting a paused turn answers
+  nothing, and delivering that abort after the human unblocked the turn would be
+  worse. The guard re-fires on the following calls if the loop is real.
+- **a mid-stream break still happens.** Ending one runaway call speaks to nobody,
+  and its terminal `finish` chunk is stream grammar rather than a message.
+
+`turn/end` closes every open wait. The approval pair is written inside one turn,
+so a prompt that never got its `approval/decided` — a cancelled step, a window the
+human closed — would otherwise mute the guard for the rest of the session.
+
+**Boundary:** the question signal is exact in `tool-ask-user`'s default `legacy`
+mode, where the call returns only after the human answers. In `timed` mode that
+tool acknowledges at once and the answer arrives later, so the guard cannot see
+the wait and reacts exactly as it did before `0.7.0`. A permission prompt is
+unaffected by that mode and is always observed.
+
+Set `deferWhileAwaitingHuman: false` to restore the unconditional reaction.
+
 ## Install
 
 ```sh
@@ -330,12 +467,14 @@ interface Config {
   maxThinkingSteps?: number
   /** Minimum reasoning text in one call before it is judged at all. Default 2048 chars. */
   minReasoningChars?: number
-  /** Intra-call repeated-gram coverage at which a call is flagged. Language-agnostic (handles CJK, no whitespace). Default 0.5. */
+  /** Intra-call repeated-gram coverage at which a call is flagged. `0` disables it, which is the default since v0.4.0. Set it explicitly (e.g. `0.9`) to judge one call. */
   repeatRatio?: number
   /** Cross-call similarity: how much of the previous call's distinct reasoning must reappear before this call counts as a repetition. 0 disables. Default 0.8. */
   similarityThreshold?: number
   /** Action on a threshold crossing: 'warn' | 'steer' (default) | 'cancel'. */
   escalate?: 'warn' | 'steer' | 'cancel'
+  /** Hold the reaction while a human is being waited on, releasing a held notice when the answer lands. Default true. */
+  deferWhileAwaitingHuman?: boolean
   /** How many times one agent may be reacted to before the guard stops re-firing. Default 4. */
   maxFires?: number
   /** Cancel cause *reason* when escalate is 'cancel'. Default 'thinking-loop'. */
@@ -350,6 +489,12 @@ interface Config {
   maxRepeatedReasoningCycleChars?: number
   /** Shortest reasoning tail span that must be an exact repetition of one period before the reasoning rule fires. Default 256. */
   minRepeatedReasoningCycleChars?: number
+  /** Longest repeating period of a TOOL CALL's arguments, in characters, that ends the stream mid-call. 0 disables. Default 64. */
+  maxRepeatedArgumentCycleChars?: number
+  /** Shortest argument tail span that must be an exact repetition of one period before the argument rule fires. Default 256. */
+  minRepeatedArgumentCycleChars?: number
+  /** Cumulative argument characters one tool call may stream before it is cut. 0 disables. Default 0. */
+  maxToolArgumentChars?: number
   /** Shortest sentence unit of the REASONING, in characters, that counts toward the density measure. Default 8. */
   minReasoningSentenceChars?: number
   /** Sentence units a call must produce before its density is judged at all. Default 64. */
@@ -375,9 +520,16 @@ interface Config {
   similarity. A stuck model usually restates the previous step's material and
   appends another sentence; Jaccard would dilute that with the new material and
   read the step as progress, while containment reports the repetition directly.
-- A call shorter than `minReasoningChars` is neither counted nor treated as
-  progress: a brief "ok, continuing" must not clear a run built from substantive
-  steps.
+- A call shorter than `minReasoningChars` is **never counted**, and what it does
+  to the run depends on whether the call produced output. A reasoning-only burst
+  is neither counted nor treated as progress — a brief "ok, continuing" must not
+  clear a run built from substantive steps. A short call that *did* emit visible
+  output **ends the run**, because output is the same signal the `reasoning-only`
+  branch rests on. The counter is a count of **consecutive** stalled calls, and an
+  answer in between makes any count across it non-consecutive; skipping such a
+  call let two stalls stand on either side of real work and fire on a run nothing
+  had continued (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4),
+  amplifier 1).
 - Both content checks are cheap O(n) heuristics over fixed-length grams
   (language-agnostic, so CJK with no whitespace works) and run only once a call is
   already long, so cost is bounded.
@@ -406,24 +558,27 @@ node node_modules/@argszero/cordis-plugin-thinking-loop-guard/tools/analyze-sess
 ```
 
 ```text
-  #   turn/step   reasonChars  textChars  chunks  verdict             fired  repeatedRun  cycleSpan  reasonCycle  novelty  break
-   1  0/0                  64          0       0  reasoning-only                       0          0            0    1.000
-   2  0/1                  64          3       1  repeated-material   repeated-material            1          0            0    1.000
-   3  0/2                  82          2       1  progress                             1          0            0    0.667
+  #   turn/step   reasonChars  textChars  chunks  verdict             fired  repeatedRun  cycleSpan  reasonCycle  novelty  argChars  break
+   1  0/0                  87          0       0  reasoning-only                       0          0            0    1.000         0
+   2  0/1                  87         14       1  repeated-material   repeated-material            1          0            0    1.000         0
+   3  0/2                  96          2       1  progress                             1          0            0    1.000         0
+   4  0/3                  92          2       1  progress                             1          0            0    0.667         0
 
-stalled steps: 2/3  (over the 3 step(s) this tool could read — see coverage)  |  reactions: 1  |  steps that emitted text: 2
-intra-call repetition: 0 call(s) would be cut mid-stream (0 by identical chunks, maxRepeatedText = 60; 0 by a repeating cycle in the visible output, ...; 0 by a repeating cycle in the reasoning, ...; 0 by exhausted material in the reasoning, ...)
+stalled steps: 2/4  (over the 4 step(s) this tool could read — see coverage)  |  reactions: 1  |  steps that emitted text: 3
+intra-call repetition: 0 call(s) would be cut mid-stream (0 by identical chunks, maxRepeatedText = 60; 0 by a repeating cycle in the visible output, ...; 0 by a repeating cycle in the reasoning, ...; 0 by exhausted material in the reasoning, ...; 0 by repeated tool-call arguments, ...)
 ```
 
-The `repeatedRun` / `cycleSpan` / `reasonCycle` / `novelty` / `break` columns
-describe the intra-call rules: [identical deltas](#single-call-repetition-maxrepeatedtext),
+The `repeatedRun` / `cycleSpan` / `reasonCycle` / `novelty` / `argChars` /
+`break` columns describe the intra-call rules: [identical deltas](#single-call-repetition-maxrepeatedtext),
 [cycled visible output](#cycled-repetition-maxrepeatedcyclechars), [cycled
-reasoning](#reasoning-channel-repetition-maxrepeatedreasoningcyclechars) and
-[exhausted reasoning](#reasoning-that-has-run-out-of-material-minreasoningnoveltyratio).
+reasoning](#reasoning-channel-repetition-maxrepeatedreasoningcyclechars),
+[exhausted reasoning](#reasoning-that-has-run-out-of-material-minreasoningnoveltyratio)
+and [repeated tool-call arguments](#tool-call-arguments-maxrepeatedargumentcyclechars-maxtoolargumentchars),
+whose verdict also names the block that tripped and its argument size.
 `novelty` is the share of the call's sentence units that were new material, read
 at the moment the density rule would have fired and otherwise over the whole
 call, so a `1.000` on a call that says the same three sentences says "every unit
-was distinct" rather than "not measured" — the third call above repeats one of
+was distinct" rather than "not measured" — the fourth call above repeats one of
 its three sentences and reads `0.667`. Every
 rule the plugin ships is answered here in the same release, because a rule the
 plugin has and the tool does not would make the tool quietly wrong about the very
@@ -436,7 +591,9 @@ point: that failure is invisible to every per-call rule.
   `--threshold 2`, `--min-chars 512`, `--max-fires 4`,
   `--max-repeated-text 60`, `--max-repeated-cycle 64`,
   `--max-repeated-reasoning-cycle 64`, `--min-reasoning-sentence-chars 8`,
-  `--min-reasoning-sentences 64`, `--min-reasoning-novelty 0.05`. `--json`
+  `--min-reasoning-sentences 64`, `--min-reasoning-novelty 0.05`,
+  `--max-repeated-argument-cycle 64`, `--min-repeated-argument-cycle 256`,
+  `--max-tool-argument 0`. `--json`
   emits the raw per-step records.
 - It reads **all three** durable attempt formats: `assistant/chunk` (session
   format v1, dsh ≤ 0.1.2-rc.1), and from session format v2 (dsh ≥ 0.1.3-alpha.1,
@@ -476,6 +633,12 @@ point: that failure is invisible to every per-call rule.
 
 | Version | Change |
 |---|---|
+| 0.7.0 | **A reaction no longer talks over a question the agent is waiting on** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4), the reporter's second request). The correction is delivered into a turn that is paused for a person, which preempts the prompt on screen, and an `escalate: 'cancel'` can abort the step that prompt belongs to. The wait is observable without injecting an interaction service: `approval/asked`→`approval/decided` is an audit pair the approval service writes inside one open turn, and an `ask_user_question` `tool/call` with no `tool/result` yet is an outstanding question in that tool's default `legacy` mode. A new `session/event` listener folds both into a per-session wait; while any prompt is open a `warn`/`steer` notice is held and delivered to its own agent once the last answer lands (newest wins), and a `cancel` is withheld rather than replayed. The mid-stream break and its terminal `finish` are untouched — ending one runaway call speaks to nobody. `turn/end` closes every open wait, so a prompt that never got its decision cannot mute the guard for the rest of the session. `deferWhileAwaitingHuman` (default `true`) is the opt-out. The listener binds `session/event` by name with a narrowed structural shape rather than adding `@deepseek-ai/dsh-session` to the peer matrix, which would put all thirty-two admitted lines back through the probe; a line that never emits these events simply never defers. `test/awaiting-human.spec.mjs` holds eight arms — the control that still steers, both prompt kinds holding and releasing, an ordinary tool call holding nothing, two prompts releasing only on the last answer, the withheld cancel plus its resumption, the `turn/end` sweep, and the opt-out — and the six behaviour arms fail on `0.6.0` on their own assertions. |
+| 0.6.0 | **The offline analyzer answers for the tool-call argument channel, which `0.5.0` left out.** The analyzer's job is "would the installed guard have cut this call?", and its own header states the rule that keeps that true: every breaker the plugin ships is answered here in the same release. `0.5.0` added the argument breaker and did not add it here, so the tool printed `0 call(s) would be cut mid-stream` about the exact shape the release was built for — measured on a fixture of discussion #14925's five cycling fragments, `0.5.0`'s analyzer reports `wouldBreak false` while the shipped breaker trips `repeating-tool-arguments` on the same deltas. The tool now replays the **shipped `ToolArgumentBreaker`** in stream order over each call's argument deltas, per block index, and reports `argumentChars` plus the tripping block's index, tool name and size, so a cut in one of two parallel calls is attributable. The packed `tool-call-chunks` record carries no block index of its own, so its deltas are folded onto block 0 and the README says so rather than implying a precision the format does not have. `--max-repeated-argument-cycle`, `--min-repeated-argument-cycle` and `--max-tool-argument` match the other rules' flags. `test/analyzer-arguments.spec.mjs` holds six arms — the reported shape from both durable formats, the block index and tool name, a legitimate 14,000-character payload as the false-positive control, two parallel calls where only the stuck one trips, the budget rule reporting itself, and a **drift guard** that fails by name when the schema resolves a numeric threshold the tool does not carry, which is the check that would have caught this release. The first two arms fail on `0.5.0` on their own assertions. |
+| 0.5.0 | **Tool-call arguments get their own breaker** (discussion [#14925](https://github.com/deepseek-ai/deepseek-harness/discussions/14925)). One `generate_image` call streamed 44,791 argument deltas over nearly fifteen minutes, ~97% of them from five cycling fragments, and never formed JSON; the breakers above read visible text and reasoning only, so `tool-call-delta` reached none of them, and the per-call detector judges a call only after it ends — which this one never did. `maxRepeatedArgumentCycleChars` (default `64`, floor `256`) runs the periodic-tail scan on a call's accumulated arguments, keyed by block index so parallel calls are judged separately; `maxToolArgumentChars` (default `0`, off) is a flat cumulative budget for deployments that prefer a size bound. Both route into the existing terminal `REPETITIVE_OUTPUT` finish and name the tool, and the cut is safe for dispatch because the loop reads assembled blocks only when the finish is not an error. `test/tool-argument-breaker.spec.mjs` fails on `0.4.2` on its own assertions — the reported shape not cut, and the tool not named. |
+| 0.4.2 | **A short call that produced output now ends the stalled run instead of being skipped** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4), amplifier 1). The entry point checked `minReasoningChars` before it looked at `hasOutput`, so a call under the floor returned early and neither counted nor reset — and the floor is 2,048, which real answers sit under: the report's own session had a normal answer at 2,026 characters. Two stalls before it and one after made three, and the guard steered at a point where the user was waiting for a decision. The output signal does not need the material floor: a call that emitted visible text or a tool call is progress by the same rule the `reasoning-only` branch uses (`!hasOutput`), so it now clears the counter. A short **reasoning-only** burst still neither counts nor resets, which is what the floor is for — its material is too thin to judge for repetition. The practical difference is that the count is now consecutive by construction: the same three-stall run separated by an answer no longer fires, and it does fire again once three stalled calls actually follow each other. `test/detection.spec.mjs` states both halves — the reasoning-only burst that must hold the run, and the answer that must end it — and the second fails on `0.4.1` on its own assertion, with no missing symbol to blame. The offline analyzer needed no change: it calls the same `observe`. |
+| 0.4.1 | **Admits the `0.2.2` and `0.2.3` lines, which the shipped range refused, and the cordis build the newest of them installs.** `dsh`'s own `next` tag is `0.2.2-rc.5` and its `alpha` tag `0.2.3-alpha.2`, so every default install resolved into an `ERESOLVE`: the range ended at `>=0.2.1-alpha.1 <0.3.0-0`, whose comparators name no `0.2.2` tuple, so under npm's reading both lines were refused. `@deepseek-ai/cordis` was worse and older: `^4.0.2` refuses `4.2.0-alpha.1` under both readings and `4.0.5-alpha.1` under npm's — the builds `0.2.3-alpha.2` and `0.2.1-alpha.1` respectively install. The last segment becomes three (`<0.2.2-0`, then `0.2.2-rc.1`–`0.2.3`, then `0.2.3-alpha.1`–`0.3.0-0`) and cordis gets four, so both readings admit the same set again; `0.2.2-alpha.2`/`alpha.3` stay out because nothing was run against them. Fixing the instrument came first and is part of the release: the probe pinned each line's peers off that line's own `dsh-agent` alone, and from `0.2.2-rc.5` on `@deepseek-ai/dsh-llm` declares a peer of its own, `@deepseek-ai/dsh-error`, which `dsh-agent` never names — so the probe's tree was missing that package and the suite died with `ERR_MODULE_NOT_FOUND` before a single test ran, which reads as "the line is broken" when it is the probe that left a package out. `linePeers` now closes over whichever package declares a peer, transitively. `npm run test:probe-lines` then re-measured **every** admitted line — thirty-two, including the twelve versions published since the record was frozen on 2026-10-18 — and all pass: the fifteen lines through `0.2.0-rc.2` report 141 tests, the seventeen from `0.2.1-alpha.1` on 140 plus the one grammar arm those lines must skip. `test/peer-range.spec.mjs` gains the same computed-admission check for cordis that the dsh pair already had, and `test/peer-lines.mjs` carries a frozen cordis list beside the dsh one. |
+| 0.4.0 | **The single-call `low-entropy` arm is off by default, and its notice stops claiming a loop** (issue [#4](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/4)). The reporter's source reading was correct and its diagnosis was not: `repeatRatio` saturates with length rather than biasing CJK. Measured on the shipped function at ~2,400 characters, ordinary Chinese scores 0.81 and ordinary English 0.82, a real eight-sentence cycle 0.90, a legitimate log/table 0.98 and a true `好。执行。` loop 1.00; on the same coherent material the ratio climbs 0.57 → 0.73 → 0.78 → 0.79 → 0.81 at 600/1,200/1,800/2,048/2,400 characters. Since `minReasoningChars` is 2,048, every call the arm may judge sits where prose already crosses the old default of 0.5, so neither 0.5 nor the reporter's proposed 0.7 separates, and 0.85 leaves the legitimate listing (0.98) only 0.02 from the loop (1.00) — the shapes overlap, so no threshold on this statistic works. The arm is kept rather than deleted, because it is exact for the shape it was built for; `repeatRatio: 0` (the new default) disables it, matching the convention `similarityThreshold` already used, and a brief call is still neither counted nor reset. The `low-entropy` notice now states what was measured instead of asserting "a self-repeating reasoning loop". The offline analyzer's defaults move with the plugin's and gain `--repeat-ratio`, so a recorded session can still be asked for the arm. `test/low-entropy-calibration.spec.mjs` pins the decision against 2,400-character samples of both scripts, the opt-in control, the default value, the notice wording, and the analyzer's agreement with the plugin — five of its nine arms fail on 0.3.3, each naming the behaviour this release adds. |
 | 0.3.3 | **The offline analyzer reads successful model calls again.** `f99b06eaed` ("embed assistant streams in format v2", first shipped in `dsh-v0.1.3-alpha.1`) split one model call across two events: `assistant/message` for a call that committed a surface message, `assistant/attempt` for a call that committed none. The analyzer dispatched on `assistant/chunk` and `assistant/attempt` only, so every **successful** call fell through to the skipped-type inventory: on a v2 session it reported `stalled 0/N` over the failed attempts alone, and its own `⚠ … look like assistant stream content` warning then explained away the mass it had just discarded. That is precisely the reading issue [#1](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/1) was opened on, so the tool that was supposed to answer the report was reproducing it. `assistant/message` is now a third readable format, sharing one flattening path with `assistant/attempt`; when a message's compacted `stream` omits a channel, the assembled `message.content` blocks complete it, each channel counted exactly once. The four new tests pin the success path, the block fallback, the once-per-channel rule in **both** directions, and the `block-start`/`block-end`/`usage`/`finish` chunk kinds as known framing rather than format drift. Five mutations were run against them: dropping the per-channel guard survived the original "both channels in the stream" fixture — that fixture is answered by an earlier short-circuit — so a half-populated-stream test was added until it died; removing the pre-short-circuit itself is an equivalent mutant, because the per-channel guards already skip both channels. |
 | 0.3.2 | **Admits the whole `0.2.1` line, which the previous range excluded — and that exclusion was a silent break, not a conservative one** (issue [#3](https://github.com/argszero/cordis-plugin-thinking-loop-guard/issues/3)). The range ended at `>=0.2.0-rc.1 <0.2.1`, and dsh drops a profile bundle whose peers are unmet rather than warning about it (`unmetRequirements`, `packages/boot/app-boot/src/plugin-compatibility.ts`): installing the plugin beside a `0.2.1` dsh would have stopped it loading on the day that line shipped. The reason it was excluded is real but was answered with the wrong instrument: commit [`f028f25667`](https://github.com/deepseek-ai/deepseek-harness/commit/f028f25667) (2026-09-30, "remove runtime invariant plugins") deleted `@deepseek-ai/dsh-invariants` and every `<pkg>/invariant` subpath, so the arm that ran the plugin's synthesized `finish` through the real stream-grammar validator had nothing to call on those lines. Refusing the line protected the suite's completeness at the user's expense — a line the suite cannot fully test is still a line a user runs. The arm now **asks the shipped module where the line still publishes it and falls back to a frozen transcription** (`test/grammar.mjs`) where upstream removed it, naming the regime in the test title; `test/grammar.spec.mjs` holds the transcription to the module on every line that has one and reports itself skipped, with that reason, where none exists. `npm run test:probe-lines` re-measured **all twenty-two admitted lines** with every dsh peer pinned to the line: the fifteen lines through `0.2.0-rc.2` pass 135 tests, and each of the seven `0.2.1` lines passes 134 with exactly that one arm skipped — start there if a future line needs the same treatment. No `engines.dsh` field was added: in `unmetRequirements` it takes the decision alone, so declaring it would turn a measured per-line claim into an untested assertion that overrides the peer data. |
 | 0.3.1 | **The same code as 0.3.0, republished with a correct commit pointer.** `0.3.0` was published before its own commit existed, so the registry recorded the *previous* release's commit (`5f754cf`) as its `gitHead` — the tarball was right and the pointer was wrong, which is exactly the sort of thing a source-verifying consumer should not have to discover. No behaviour change; the file hashes of `lib/` are identical. Use this version. |
@@ -497,14 +660,20 @@ point: that failure is invisible to every per-call rule.
 
 ## Compatibility
 
-- **Every published dsh line from 0.1.2-rc.1 through 0.2.1-rc.2** — twenty-two
-  lines — works: each has had the full suite run against it with **every** dsh
-  package pinned to that single line (`tsc` clean). That matrix is not a table
+- **Every published dsh line from 0.1.2-rc.1 through 0.2.3-alpha.2** —
+  thirty-two lines — works: each has had the full suite run against it with
+  **every** dsh package pinned to that single line (`tsc` clean). That matrix is
+  not a table
   kept by hand: `npm run test:probe-lines` installs each line into its own tree
   and runs it, and `test/peer-lines.mjs` is the record both it and the range test
   read.
-- The suite reports **135 tests** on the fifteen lines through `0.2.0-rc.2`, and
-  **134 passing plus one skipped** on each of the seven `0.2.1` lines. The skipped
+- As of `0.7.0` the suite reports **150 tests** on the fifteen lines through
+  `0.2.0-rc.2`, and **149 passing plus one skipped** on each of the seventeen
+  lines from `0.2.1-alpha.1` on. Those two figures move whenever an arm is
+  added; `npm run test:probe-lines` is what produces them, and it runs every
+  spec file that exercises the plugin, including this release's
+  `test/awaiting-human.spec.mjs`, so a new arm is measured on all thirty-two
+  lines rather than in one of them. The skipped
   arm is the one that holds this plugin's frozen stream-grammar transcription to
   the *shipped* validator: upstream deleted that module on 2026-09-30
   (`f028f25667`, "remove runtime invariant plugins"), so from `0.2.1-alpha.1` on
@@ -523,7 +692,13 @@ point: that failure is invisible to every per-call rule.
 - The guard needs `@deepseek-ai/dsh-agent` / `@deepseek-ai/dsh-llm`:
 
   ```
-  >=0.1.2-rc.1 <0.1.3 || >=0.1.3-alpha.2 <0.1.4 || >=0.1.5-alpha.1 <0.2.0 || >=0.1.6-alpha.1 <0.2.0 || >=0.1.7-alpha.1 <0.2.0 || >=0.2.0-rc.1 <0.2.1 || >=0.2.1-alpha.1 <0.3.0-0
+  >=0.1.2-rc.1 <0.1.3 || >=0.1.3-alpha.2 <0.1.4 || >=0.1.5-alpha.1 <0.2.0 || >=0.1.6-alpha.1 <0.2.0 || >=0.1.7-alpha.1 <0.2.0 || >=0.2.0-rc.1 <0.2.1 || >=0.2.1-alpha.1 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3 || >=0.2.3-alpha.1 <0.3.0-0
+  ```
+
+  and `@deepseek-ai/cordis`, across the builds those lines install:
+
+  ```
+  >=4.0.2 <4.0.5 || >=4.0.5-alpha.1 <4.0.6-0 || >=4.1.0 <4.2.0 || >=4.2.0-alpha.1 <5
   ```
 
 ### Why the peer range looks like that
@@ -543,15 +718,17 @@ you have to avoid both:
 ">=0.1.2-rc.1 <0.2.0"
 
 // What we ship: one comparator per supported tuple line.
-">=0.1.2-rc.1 <0.1.3 || >=0.1.3-alpha.2 <0.1.4 || >=0.1.5-alpha.1 <0.2.0 || >=0.1.6-alpha.1 <0.2.0 || >=0.1.7-alpha.1 <0.2.0 || >=0.2.0-rc.1 <0.2.1 || >=0.2.1-alpha.1 <0.3.0-0"
+">=0.1.2-rc.1 <0.1.3 || >=0.1.3-alpha.2 <0.1.4 || >=0.1.5-alpha.1 <0.2.0 || >=0.1.6-alpha.1 <0.2.0 || >=0.1.7-alpha.1 <0.2.0 || >=0.2.0-rc.1 <0.2.1 || >=0.2.1-alpha.1 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3 || >=0.2.3-alpha.1 <0.3.0-0"
 ```
 
-Several generations are in active use at once — as of this release the `0.2.1`
-line is published up to `0.2.1-rc.2` and has not reached a stable `0.2.1` yet,
-while the individual packages carry staler `latest` tags of their own (`dsh-agent`
-still says `0.1.0-rc.6`) — so one comparator per live tuple is needed. The newest
-comparator ends at `<0.3.0-0` rather than at a fixed patch: `0.3.0-0` is the
-lowest possible `0.3.0` prerelease, so every `0.2.1` build is admitted while the
+Several generations are in active use at once — as of this release no dsh line has
+reached a stable version: `0.2.1` went to `0.2.1-rc.5`, `0.2.2` to `0.2.2-rc.5`
+and `0.2.3` is at `0.2.3-alpha.2`, while the individual packages carry staler
+`latest` tags of their own (`dsh-agent` still says `0.1.0-rc.6`, and the newest
+builds sit on `next` and `alpha`) — so one comparator per live tuple is needed.
+The newest comparator ends at `<0.3.0-0` rather than at a fixed patch: `0.3.0-0`
+is the lowest possible `0.3.0` prerelease, so every `0.2.3` build is admitted
+while the
 next minor line still has to earn its place by being measured. v0.1.1 shipped
 the first form and could not be installed at all (`ETARGET`); v0.1.2 shipped the
 second and rejected the `0.1.5` line (`ERESOLVE`); v0.1.6 shipped a union that had
@@ -561,9 +738,10 @@ line, newest release included, for a plugin whose suite passes on both.
 That segment is written as its own comparator rather than by widening the one
 before it to `>=0.2.0-rc.1 <0.3.0-0`, and the difference is not cosmetic — it
 matters only on the *other* reading of the same range. Measured with `semver@7`
-over the published list: `>=0.2.0-rc.1 <0.3.0-0` admits **15** of the 22 lines
-under default semantics and all 22 with `includePrerelease: true`, while the
-shipped segments admit the same 22 on both readings. A prerelease passes a group
+over the published list: `>=0.2.0-rc.1 <0.3.0-0` admits **2** of today's 49
+published versions under default semantics and 21 with `includePrerelease: true`,
+while the shipped segments admit the same 32 on both readings. A prerelease
+passes a group
 only when a comparator in the *same* `major.minor.patch` tuple carries a
 prerelease tag, and `0.2.1-alpha.1` has no comparator of that tuple in the wide
 form. dsh reads the range with `includePrerelease: true`
@@ -573,8 +751,9 @@ two-consumer split this file already documents for the old union, one level
 finer.
 
 The range deliberately admits **only** the lines this plugin is tested on: the
-twenty-two listed in `test/peer-lines.mjs`, and nothing else among the published
-versions. Everything older (`0.1.0-rc.*`, `0.1.1-rc.*`, `0.1.2-alpha.*`) gets a
+thirty-two listed in `test/peer-lines.mjs`, and nothing else among the published
+versions — `0.2.2-alpha.2` and `0.2.2-alpha.3` included, because nothing was run
+against them. Everything older (`0.1.0-rc.*`, `0.1.1-rc.*`, `0.1.2-alpha.*`) gets a
 loud `ERESOLVE` rather than a silent runtime failure on a generation the guard has
 never been exercised against. Add a comparator for your line only after running the suite against it —
 `test/peer-range.spec.mjs` computes this set with `semver` and fails if the range

@@ -129,14 +129,30 @@ test('an intra-call degenerate repetition is detected on its own', () => {
 /* short bursts                                                               */
 /* -------------------------------------------------------------------------- */
 
-test('a short burst neither counts nor clears an accumulated run', () => {
+test('a short reasoning-only burst neither counts nor clears an accumulated run', () => {
   const d = detector()
   // base call, then two stalls (the third stall comes after the short burst).
   for (let step = 0; step < 3; step++) d.observe({ hasOutput: true, reasoning: reasoning('stuck subject') })
-  // A brief step is below minReasoningChars: it must not be read as progress,
-  // so it neither counts nor clears the run already accumulated.
-  assert.equal(d.observe({ hasOutput: true, reasoning: 'ok, continuing' }), undefined)
+  // A brief reasoning-only step is below minReasoningChars: its material is too
+  // thin to judge, so it neither counts nor clears the run already accumulated.
+  assert.equal(d.observe({ hasOutput: false, reasoning: 'ok, continuing' }), undefined)
   assert.equal(d.takeFire(), undefined, 'the short burst must not have cleared the run')
+  assert.equal(d.observe({ hasOutput: true, reasoning: reasoning('stuck subject') }), 'repeated-material')
+  assert.equal(d.takeFire(), 'repeated-material')
+})
+
+test('a short call that produced output clears the run instead of being skipped', () => {
+  const d = detector()
+  // Issue #4's amplifier 1, as it happened: two stalls, then a normal answer
+  // whose reasoning sat 22 characters under the floor. Skipping that call left
+  // the run standing and the next stalled call fired on it.
+  for (let step = 0; step < 3; step++) d.observe({ hasOutput: true, reasoning: reasoning('stuck subject') })
+  assert.equal(d.observe({ hasOutput: true, reasoning: 'ok, continuing' }), undefined)
+  assert.equal(d.takeFire(), undefined, 'an answer ends the run, whatever its reasoning length')
+  // The run restarts at zero: one further stall is not enough.
+  assert.equal(d.observe({ hasOutput: true, reasoning: reasoning('stuck subject') }), 'repeated-material')
+  assert.equal(d.observe({ hasOutput: true, reasoning: reasoning('stuck subject') }), 'repeated-material')
+  assert.equal(d.takeFire(), undefined, 'a count that real work interrupted must not fire')
   assert.equal(d.observe({ hasOutput: true, reasoning: reasoning('stuck subject') }), 'repeated-material')
   assert.equal(d.takeFire(), 'repeated-material')
 })

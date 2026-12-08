@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { satisfies } from 'semver'
-import { PUBLISHED, SUPPORTED, PEER_DEPS } from './peer-lines.mjs'
+import { CORDIS_PUBLISHED, CORDIS_SUPPORTED, PUBLISHED, SUPPORTED, PEER_DEPS } from './peer-lines.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 
@@ -128,11 +128,11 @@ test('the range admits the same set under the reading the bundle gate uses', () 
   // dsh load it", and a range that passes only one of them is a range that is
   // broken for half its users.
   //
-  // Measured on the form this release first considered — widening the last
-  // segment to `>=0.2.0-rc.1 <0.3.0-0` — 15 of these 22 lines are admitted by
-  // default and all 22 under the flag, because `0.2.1-alpha.1` finds no
-  // comparator of its own tuple. That range would have been right for the gate
-  // and an `ERESOLVE` for the installer.
+  // Measured on the form 0.3.2 first considered — widening the last segment to
+  // `>=0.2.0-rc.1 <0.3.0-0` — 2 of the versions published today are admitted by
+  // default and 21 under the flag, because a prerelease finds no comparator of
+  // its own tuple. That range would have been right for the gate and an
+  // `ERESOLVE` for the installer.
   for (const dep of PEER_DEPS) {
     const range = pkg.peerDependencies[dep]
     assert.deepEqual(
@@ -149,5 +149,33 @@ test('the dev pins stay on a line the range admits', () => {
   for (const dep of PEER_DEPS) {
     const pin = pkg.devDependencies[dep]
     assert.ok(SUPPORTED.includes(pin), `devDependency ${dep}@"${pin}" is not in the tested set`)
+  }
+})
+
+test('the cordis peer admits the builds the supported lines install', () => {
+  // `@deepseek-ai/cordis` is the plugin's other peer, and it carried the same
+  // defect this release fixes on the dsh pair. `^4.0.2` refuses `4.2.0-alpha.1`
+  // under both readings and `4.0.5-alpha.1` under npm's — and those are exactly
+  // the builds `0.2.3-alpha.2` and `0.2.1-alpha.1` install (`dsh-agent`'s own
+  // peer is `~4.2.0-alpha.1` and `~4.0.5-alpha.1`). A user on either line had the
+  // bundle dropped for an unmet peer, silently, and nothing in this file saw it
+  // because only the dsh half was computed.
+  //
+  // Same shape as the dsh assertion above, and for the same reason: compute the
+  // admitted set, then hold both readings to it.
+  const range = pkg.peerDependencies['@deepseek-ai/cordis']
+  assert.ok(range, 'the cordis peer dependency must be declared')
+  assert.deepEqual(
+    CORDIS_PUBLISHED.filter((v) => satisfies(v, range)),
+    CORDIS_SUPPORTED,
+    `the range "${range}" admits [${CORDIS_PUBLISHED.filter((v) => satisfies(v, range)).join(', ')}]`,
+  )
+  assert.deepEqual(
+    CORDIS_PUBLISHED.filter((v) => satisfies(v, range, { includePrerelease: true })),
+    CORDIS_SUPPORTED,
+    'cordis must admit the same builds under both readings',
+  )
+  for (const out of ['4.0.1', '4.0.6-alpha.1', '5.0.0']) {
+    assert.equal(satisfies(out, range), false, `cordis must not admit ${out}`)
   }
 })

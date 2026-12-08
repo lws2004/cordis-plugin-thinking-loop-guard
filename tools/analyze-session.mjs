@@ -41,11 +41,14 @@
  * period at the tail of either channel. Those are the only measures that
  * describe a call repeating itself for minutes without ever ending — a shape
  * invisible to every per-call verdict on purpose, since the call never
- * completes. Three columns answer "would the shipped breaker have cut this
- * call?" for the three rules the plugin ships: `repeatedRun` (identical visible
- * deltas, `--max-repeated-text`), `cycleSpan` (the exact verbatim period at the
- * tail of the visible output, `--max-repeated-cycle`) and `reasoningCycleSpan`
- * (the same on the thinking channel, `--max-repeated-reasoning-cycle`).
+ * completes. Four columns answer "would the shipped breaker have cut this
+ * call?" for the four rules the plugin ships over these channels: `repeatedRun`
+ * (identical visible deltas, `--max-repeated-text`), `cycleSpan` (the exact
+ * verbatim period at the tail of the visible output, `--max-repeated-cycle`),
+ * `reasoningCycleSpan` (the same on the thinking channel,
+ * `--max-repeated-reasoning-cycle`) and `argumentChars` (the tool-call argument
+ * channel, `--max-repeated-argument-cycle` and `--max-tool-argument`), whose
+ * verdict names the block that tripped.
  *
  * The cycle rule exists because of discussion #7043: a call bleeding `好。 / 发。 /
  * 好。 / 好。` for tens of lines has a run of identical deltas of 2, so the chunk
@@ -66,12 +69,12 @@
  * `coverage`, with `verdictScopeIncomplete` as the machine-readable flag.
  */
 import { readFileSync } from 'node:fs'
-import { LoopDetector, SentenceUnitCounter, countRepeatedText, trailingCycle, trailingReasoningCycle } from '../lib/index.js'
+import { LoopDetector, SentenceUnitCounter, ToolArgumentBreaker, countRepeatedText, trailingCycle, trailingReasoningCycle } from '../lib/index.js'
 
 const DEFAULT_CONFIG = {
   maxThinkingSteps: 3,
   minReasoningChars: 2048,
-  repeatRatio: 0.5,
+  repeatRatio: 0,
   similarityThreshold: 0.8,
   maxFires: 4,
   maxRepeatedText: 60,
@@ -82,13 +85,16 @@ const DEFAULT_CONFIG = {
   minReasoningSentenceChars: 8,
   minReasoningSentences: 64,
   minReasoningNoveltyRatio: 0.05,
+  maxRepeatedArgumentCycleChars: 64,
+  minRepeatedArgumentCycleChars: 256,
+  maxToolArgumentChars: 0,
 }
 
 function parseArgs(argv) {
   const config = { ...DEFAULT_CONFIG }
   let file
   let asJson = false
-  const flags = { '--similarity': 'similarityThreshold', '--threshold': 'maxThinkingSteps', '--min-chars': 'minReasoningChars', '--max-fires': 'maxFires', '--max-repeated-text': 'maxRepeatedText', '--max-repeated-cycle': 'maxRepeatedCycleChars', '--min-repeated-cycle': 'minRepeatedCycleChars', '--max-repeated-reasoning-cycle': 'maxRepeatedReasoningCycleChars', '--min-repeated-reasoning-cycle': 'minRepeatedReasoningCycleChars', '--min-reasoning-sentence-chars': 'minReasoningSentenceChars', '--min-reasoning-sentences': 'minReasoningSentences', '--min-reasoning-novelty': 'minReasoningNoveltyRatio' }
+  const flags = { '--similarity': 'similarityThreshold', '--threshold': 'maxThinkingSteps', '--min-chars': 'minReasoningChars', '--max-fires': 'maxFires', '--max-repeated-text': 'maxRepeatedText', '--max-repeated-cycle': 'maxRepeatedCycleChars', '--min-repeated-cycle': 'minRepeatedCycleChars', '--max-repeated-reasoning-cycle': 'maxRepeatedReasoningCycleChars', '--min-repeated-reasoning-cycle': 'minRepeatedReasoningCycleChars', '--min-reasoning-sentence-chars': 'minReasoningSentenceChars', '--min-reasoning-sentences': 'minReasoningSentences', '--min-reasoning-novelty': 'minReasoningNoveltyRatio', '--repeat-ratio': 'repeatRatio', '--max-repeated-argument-cycle': 'maxRepeatedArgumentCycleChars', '--min-repeated-argument-cycle': 'minRepeatedArgumentCycleChars', '--max-tool-argument': 'maxToolArgumentChars' }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--json') { asJson = true; continue }
@@ -173,7 +179,12 @@ function readChunk(chunk, coverage) {
   if (typeof type !== 'string') return undefined
   if (type === 'reasoning-delta') return { type, text: String(chunk.text ?? '') }
   if (type === 'text-delta') return { type, text: String(chunk.text ?? '') }
-  if (type === 'tool-call-delta') return { type, text: String(chunk.argumentsDelta ?? '') }
+  // The argument breaker judges each tool-call block on its own, so the block
+  // index (and the tool name, which the adapter sets on some deltas only) travel
+  // with the delta instead of being dropped here.
+  if (type === 'tool-call-delta') {
+    return { type, text: String(chunk.argumentsDelta ?? ''), index: chunk.index, name: chunk.name }
+  }
   if (TEXT_FREE_CHUNK_TYPES.has(type)) return { type, text: '' }
   // Unknown chunk kinds carry no text this tool can use, but they still use up a
   // position in the call, so they are counted instead of vanishing.
@@ -278,9 +289,13 @@ function deltasFromStreamRecords(stream, coverage) {
       bump(coverage.unknownRecordTypes, typeof record.type === 'string' ? record.type : '(no type)')
       continue
     }
+    // A packed tool-call group carries no block index of its own, so its deltas
+    // are folded onto block 0: a file in this format cannot tell two parallel
+    // calls apart. Raw `chunk` records and v1 events do carry it.
+    const packedIndex = isToolCallGroup ? (typeof record.index === 'number' ? record.index : 0) : undefined
     for (const entry of texts) {
       const text = Array.isArray(entry) ? entry[1] : entry
-      out.push({ type, text: String(text ?? '') })
+      out.push({ type, text: String(text ?? ''), index: packedIndex })
     }
   }
   return out
@@ -325,7 +340,7 @@ function readSteps(lines, coverage) {
     const key = `${turn}/${step}`
     let group = byCoordinate.get(key)
     if (group === undefined) {
-      group = { turn, step, reasoning: '', text: '', texts: [], reasonings: [], hasOutput: false }
+      group = { turn, step, reasoning: '', text: '', texts: [], reasonings: [], arguments: [], hasOutput: false }
       byCoordinate.set(key, group)
       steps.push(group)
     }
@@ -339,9 +354,11 @@ function readSteps(lines, coverage) {
       } else if (isOutputChunk(delta.type)) {
         group.hasOutput = true
         group.text += delta.text
-        // Only text deltas participate in the intra-call breaker; tool-argument
-        // deltas are chunked by the provider's own tokenizer.
+        // Only text deltas participate in the visible-output breaker; tool-argument
+        // deltas are chunked by the provider's own tokenizer and are judged by the
+        // argument breaker instead (discussion #14925).
         if (delta.type === 'text-delta') group.texts.push(delta.text)
+        else group.arguments.push({ index: delta.index ?? 0, name: delta.name, text: delta.text })
       }
     }
   }
@@ -421,11 +438,21 @@ for (const [index, step] of steps.entries()) {
         && units.novelty <= config.minReasoningNoveltyRatio) noveltyAtBreak = units.novelty
     }
   }
+  // The tool-argument channel (discussion #14925) runs the SAME object the plugin
+  // constructs per stream, over the deltas this call emitted in stream order. A
+  // copy of the rule here would be a second opinion; the point is the installed
+  // guard's answer.
+  const argumentBreaker = new ToolArgumentBreaker({ pollMs: 0, graceMs: 0, escalate: 'steer', ...config })
+  let argumentTrip = null
+  for (const delta of step.arguments) {
+    const trip = argumentBreaker.push({ index: delta.index, name: delta.name, argumentsDelta: delta.text })
+    if (trip !== undefined) { argumentTrip = trip; break }
+  }
   const byChunks = config.maxRepeatedText > 0 && repeatRun >= config.maxRepeatedText
   const byCycle = cycleSpan > 0
   const byReasoning = reasoningCycleSpan > 0
   const byNovelty = noveltyAtBreak !== null
-  const wouldBreakBy = byChunks ? 'identical-chunks' : (byCycle ? 'repeating-cycle' : (byReasoning ? 'repeating-reasoning' : (byNovelty ? 'reasoning-novelty' : null)))
+  const wouldBreakBy = byChunks ? 'identical-chunks' : (byCycle ? 'repeating-cycle' : (byReasoning ? 'repeating-reasoning' : (byNovelty ? 'reasoning-novelty' : (argumentTrip === null ? null : argumentTrip.rule))))
   report.push({
     step: index + 1,
     turn: step.turn,
@@ -445,6 +472,10 @@ for (const [index, step] of steps.entries()) {
     // Density at the moment the rule would have fired, or the whole call's
     // density when it would not. `1` means "nothing repeated yet".
     reasoningNovelty: noveltyAtBreak ?? units.novelty,
+    // The argument channel, with the block it tripped on: in a call carrying two
+    // parallel tool calls, "a call was cut" is not enough to say which.
+    argumentChars: step.arguments.reduce((sum, delta) => sum + delta.text.length, 0),
+    argumentBreak: argumentTrip,
     wouldBreak: wouldBreakBy !== null,
     wouldBreakBy,
   })
@@ -478,7 +509,7 @@ if (asJson) {
   console.log(`config:  ${JSON.stringify(config)}`)
   console.log(`steps:   ${steps.length} model call(s)`)
   console.log('')
-  console.log('  #   turn/step   reasonChars  textChars  chunks  verdict             fired  repeatedRun  cycleSpan  reasonCycle  novelty  break')
+  console.log('  #   turn/step   reasonChars  textChars  chunks  verdict             fired  repeatedRun  cycleSpan  reasonCycle  novelty  argChars  break')
   for (const row of report) {
     console.log(
       `  ${String(row.step).padStart(2)}  ${String(row.turn)}/${String(row.call)}`.padEnd(20)
@@ -487,7 +518,11 @@ if (asJson) {
       + `${String(row.repeatedRun).padStart(11)}  ${String(row.cycleSpan).padStart(9)}  `
       + `${String(row.reasoningCycleSpan).padStart(11)}  `
       + `${row.reasoningNovelty.toFixed(3).padStart(7)}  `
-      + `${row.wouldBreak ? `BREAK(${row.wouldBreakBy})` : ''}`,
+      + `${String(row.argumentChars).padStart(8)}  `
+      + `${row.wouldBreak ? `BREAK(${row.wouldBreakBy})` : ''}`
+      + `${row.argumentBreak === null
+        ? ''
+        : ` (block ${row.argumentBreak.index}${row.argumentBreak.name === undefined ? '' : `, ${row.argumentBreak.name}`}, ${row.argumentBreak.chars} chars)`}`,
     )
   }
   const stalls = report.filter(r => r.verdict !== 'progress').length
@@ -501,6 +536,8 @@ if (asJson) {
   const byCycle = report.filter(r => r.wouldBreakBy === 'repeating-cycle').length
   const byReasoning = report.filter(r => r.wouldBreakBy === 'repeating-reasoning').length
   const byNovelty = report.filter(r => r.wouldBreakBy === 'reasoning-novelty').length
+  const byArguments = report.filter(r => r.wouldBreakBy === 'repeating-tool-arguments').length
+  const byBudget = report.filter(r => r.wouldBreakBy === 'tool-argument-budget').length
   console.log(`intra-call repetition: ${broken} call(s) would be cut mid-stream `
     + `(${byChunks} by identical chunks, maxRepeatedText = ${config.maxRepeatedText}; `
     + `${byCycle} by a repeating cycle in the visible output, maxRepeatedCycleChars = ${config.maxRepeatedCycleChars}, `
@@ -508,7 +545,10 @@ if (asJson) {
     + `${byReasoning} by a repeating cycle in the reasoning, maxRepeatedReasoningCycleChars = ${config.maxRepeatedReasoningCycleChars}, `
     + `minRepeatedReasoningCycleChars = ${config.minRepeatedReasoningCycleChars}; `
     + `${byNovelty} by exhausted material in the reasoning, minReasoningNoveltyRatio = ${config.minReasoningNoveltyRatio}, `
-    + `minReasoningSentences = ${config.minReasoningSentences}, minReasoningSentenceChars = ${config.minReasoningSentenceChars})`)
+    + `minReasoningSentences = ${config.minReasoningSentences}, minReasoningSentenceChars = ${config.minReasoningSentenceChars}; `
+    + `${byArguments} by repeated tool-call arguments, maxRepeatedArgumentCycleChars = ${config.maxRepeatedArgumentCycleChars}, `
+    + `minRepeatedArgumentCycleChars = ${config.minRepeatedArgumentCycleChars}, maxToolArgumentChars = ${config.maxToolArgumentChars}`
+    + `${byBudget === 0 ? '' : ` (${byBudget} by the argument budget)`})`)
   if (byCycle === 0 && byChunks === 0 && report.some(r => r.repeatedRun > 1)) {
     const worst = Math.max(...report.map(r => r.repeatedRun))
     console.log(`  (the longest identical-chunk run seen was ${worst}; lower --max-repeated-text to cut such calls)`)

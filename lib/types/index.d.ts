@@ -73,7 +73,8 @@
  * offered, because the breaker fires with the call's text block still open and
  * the invariant admits only `error`/`aborted` finishes in that state — measured,
  * not assumed. `breakCorrection` steers the agent so the resumed turn is told
- * what happened. Deliberately **no model fallback and no automatic retry**: a
+ * what happened — held back while the session is waiting on a human, and
+ * delivered when the answer lands (`deferWhileAwaitingHuman`). Deliberately **no model fallback and no automatic retry**: a
  * degenerate model must not be silently re-billed.
  *
  * ## Cycled repetition (discussion #7043, v0.1.8)
@@ -104,6 +105,18 @@
  * for a JSON dump. Separating "degenerate" from "legitimately repetitive" by
  * 0.06 is not a margin worth truncating a user's call over; verbatim
  * periodicity is 0 for every one of those samples.
+ *
+ * v0.4.0 revisited that measurement from the other end (issue #4), where the
+ * same ratio was used not to cut a stream but to decide a call was stalled. Run
+ * on the shipped function over ~2,400 characters, ordinary Chinese scores 0.81
+ * and ordinary English 0.82, a real eight-sentence cycle 0.90, a legitimate
+ * log/table 0.98 and a `好。执行。` loop 1.00; on the same coherent material the
+ * number climbs 0.57 -> 0.73 -> 0.78 -> 0.79 -> 0.81 at 600/1,200/1,800/2,048/
+ * 2,400 characters. Because `minReasoningChars` is 2,048, every call the arm is
+ * allowed to judge sits where ordinary prose already crosses the old default of
+ * 0.5, so the arm is now opt-in (`repeatRatio: 0` disables it, and that is the
+ * default). The rule itself is unchanged and still exact for the shape it was
+ * built on.
  *
  * ## Reasoning-channel repetition (discussion #9524, v0.2.0)
  *
@@ -148,6 +161,9 @@
  *  - `options.sessionId` → `ctx.agents.get(sessionId)` yields the live `Agent`.
  *  - `agent.steer(message)`, `agent.inject(message)`, and `agent.cancel(cause)`
  *    are public methods; a listener can react but not veto an in-flight step.
+ *  - `session/event` delivers `(session, event)` with `event.type`/`event.data`,
+ *    which is how an open approval prompt and an unanswered question are
+ *    observable without injecting an interaction service.
  *  - `agent.cancel` takes the **closed** `AgentCancelCause` union. Anything else
  *    (a bare string, a custom `kind`) makes the loop's `abortedCancelCause`
  *    `assertNever` throw inside the turn's `catch`, which leaves `turnEnds` null
@@ -198,9 +214,12 @@ export interface Config {
     minReasoningChars?: number;
     /**
      * Intra-call low-entropy ratio: coverage of one call's reasoning text by
-     * repeated fixed-length grams. Language-agnostic (handles CJK with no
-     * whitespace): a degenerate "好。执行。" loop is near 1.0; coherent exploration
-     * is low. Only consulted once `minReasoningChars` is met. Default `0.5`.
+     * repeated fixed-length grams. `0` disables the signal, which is the default
+     * since v0.4.0 (issue #4): the measure saturates with length, and because
+     * `minReasoningChars` admits only calls long enough for ordinary prose to
+     * score 0.79-0.82, no threshold separates it from a real loop — the README's
+     * "Single-call low-entropy repetition" section carries the measurements. Set
+     * it explicitly to judge single-call repetition anyway.
      */
     repeatRatio?: number;
     /**
@@ -215,6 +234,27 @@ export interface Config {
      * sends a steering message, `cancel` hard-aborts the turn. Default `steer`.
      */
     escalate?: 'warn' | 'steer' | 'cancel';
+    /**
+     * Hold the reaction back while this session is waiting on a human. With an
+     * approval prompt open, or an `ask_user_question` call not yet answered, a
+     * `warn`/`steer` notice is queued and delivered as soon as the answer lands,
+     * and a `cancel` is withheld outright — interrupting a turn that is paused for
+     * a human answers nothing, and the abort can take the prompt down with it.
+     *
+     * The mid-stream break is exempt: ending one runaway call speaks to nobody,
+     * and the terminal `finish` chunk is stream grammar rather than a message.
+     * Only the correction is deferred.
+     *
+     * Both wait signals are read off `session/event`, not off an interaction
+     * service this plugin does not inject: `approval/asked`→`approval/decided` is
+     * a pair the approval service writes inside one open turn, and an
+     * `ask_user_question` `tool/call` with no `tool/result` yet is an outstanding
+     * question — exact in `tool-ask-user`'s default `legacy` mode, where the call
+     * returns only after the human answers. In `timed` mode that tool
+     * acknowledges immediately and the answer arrives later, so the guard cannot
+     * see it; the README states that boundary. Default `true`.
+     */
+    deferWhileAwaitingHuman?: boolean;
     /**
      * How many times one agent may be reacted to before the guard stops
      * re-firing. A single intervention often does not break a strong loop, so the
@@ -355,6 +395,27 @@ export interface Config {
      * happened instead of silently continuing. Default `true`.
      */
     breakCorrection?: boolean;
+    /**
+     * Mid-stream breaker for the **tool-call arguments** channel: the longest
+     * periodic tail, in characters, that still counts as a loop. `0` disables it.
+     * Default `64`, the span the visible-output cycle rule already uses.
+     */
+    maxRepeatedArgumentCycleChars?: number;
+    /**
+     * The shortest qualifying periodic argument tail, in characters. Default `256`.
+     */
+    minRepeatedArgumentCycleChars?: number;
+    /**
+     * Cumulative `argumentsDelta` characters one tool call may stream before the
+     * call is cut, naming the tool. `0` — the default — disables the budget.
+     *
+     * Off by default on purpose: the ceiling a legitimate large `write` needs is
+     * the deployment's fact, not this plugin's to guess, and the reported stream
+     * (`discussion #14925`) is described in deltas rather than bytes, so no
+     * measured number bounds it. The repetition rule above is the discriminator;
+     * this budget is for a deployment that knows its own output ceiling.
+     */
+    maxToolArgumentChars?: number;
 }
 /** Resolved config: every field carries its validated default. */
 type ResolvedConfig = Required<Config>;
@@ -489,6 +550,61 @@ export declare class LoopDetector {
     /** Forget every observation (used when a loop is judged broken by real output). */
     reset(): void;
 }
+/** What the breaker reports when one of its rules fires. */
+export interface ToolArgumentTrip {
+    /** Which rule fired. */
+    readonly rule: BreakRule;
+    /** The block index of the offending call, so two parallel calls stay distinct. */
+    readonly index: number;
+    /** The tool's name when the adapter declared one, so the diagnostic can name it. */
+    readonly name: string | undefined;
+    /** That call's argument characters seen before the break. */
+    readonly chars: number;
+}
+/**
+ * The intra-call breaker for the **tool-call arguments** channel.
+ *
+ * Discussion #14925 is why it exists. On `0.2.2-rc.5` a single `generate_image`
+ * call streamed **44,791 argument deltas over nearly 15 minutes**, ~97% of them
+ * from the same five short fragments; the arguments never formed complete JSON,
+ * the tool never ran, and the turn died on `PI_AI_ERROR` when the stream
+ * disconnected. Nothing in v0.4.2 could act on it:
+ *
+ *  - the visible-output breaker receives `text-delta` only, and the reasoning
+ *    breaker receives `reasoning-delta` only — a `tool-call-delta` was read for
+ *    one thing only, as evidence that the call produced output (`hasOutput`),
+ *    which is precisely the reading that classes a stuck call as progress;
+ *  - the per-call detector judges a call **after** it ends, and this one never
+ *    ended.
+ *
+ * The rule is the one the other channels already use — a verbatim periodic tail
+ * — applied per tool call rather than to the whole call, because one call may
+ * carry several parallel tool calls and only one of them may be stuck. Keeping
+ * the key be the block index is what makes that distinction possible.
+ *
+ * A cumulative argument budget is offered beside it (`maxToolArgumentChars`) and
+ * is off by default; the README section says why the budget cannot be the
+ * discriminator on its own.
+ */
+export declare class ToolArgumentBreaker {
+    private readonly config;
+    private readonly calls;
+    /**
+     * @param config - the resolved plugin configuration.
+     */
+    constructor(config: ResolvedConfig);
+    /**
+     * Observe one `tool-call-delta`.
+     *
+     * @param chunk - the delta, with the block index and the tool name when known.
+     * @returns the trip, exactly once per call, or `undefined` while it is healthy.
+     */
+    push(chunk: {
+        index: number;
+        name?: string;
+        argumentsDelta: string;
+    }): ToolArgumentTrip | undefined;
+}
 /**
  * Count how many of a list of visible-output chunks are a trailing run of
  * identical payloads (compared after trimming).
@@ -515,7 +631,7 @@ export declare function countRepeatedText(texts: readonly string[]): number;
  * same text, and a call can be degenerate under either one alone (see
  * {@link SentenceUnitCounter} for why the shape rules cannot see density).
  */
-export type BreakRule = 'identical-chunks' | 'repeating-cycle' | 'repeating-reasoning' | 'reasoning-novelty';
+export type BreakRule = 'identical-chunks' | 'repeating-cycle' | 'repeating-reasoning' | 'reasoning-novelty' | 'repeating-tool-arguments' | 'tool-argument-budget';
 /**
  * The tail span that is an exact repetition of one short period, or `0` when the
  * tail is not periodic (discussion #7043).

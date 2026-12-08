@@ -73,7 +73,8 @@
  * offered, because the breaker fires with the call's text block still open and
  * the invariant admits only `error`/`aborted` finishes in that state — measured,
  * not assumed. `breakCorrection` steers the agent so the resumed turn is told
- * what happened. Deliberately **no model fallback and no automatic retry**: a
+ * what happened — held back while the session is waiting on a human, and
+ * delivered when the answer lands (`deferWhileAwaitingHuman`). Deliberately **no model fallback and no automatic retry**: a
  * degenerate model must not be silently re-billed.
  *
  * ## Cycled repetition (discussion #7043, v0.1.8)
@@ -104,6 +105,18 @@
  * for a JSON dump. Separating "degenerate" from "legitimately repetitive" by
  * 0.06 is not a margin worth truncating a user's call over; verbatim
  * periodicity is 0 for every one of those samples.
+ *
+ * v0.4.0 revisited that measurement from the other end (issue #4), where the
+ * same ratio was used not to cut a stream but to decide a call was stalled. Run
+ * on the shipped function over ~2,400 characters, ordinary Chinese scores 0.81
+ * and ordinary English 0.82, a real eight-sentence cycle 0.90, a legitimate
+ * log/table 0.98 and a `好。执行。` loop 1.00; on the same coherent material the
+ * number climbs 0.57 -> 0.73 -> 0.78 -> 0.79 -> 0.81 at 600/1,200/1,800/2,048/
+ * 2,400 characters. Because `minReasoningChars` is 2,048, every call the arm is
+ * allowed to judge sits where ordinary prose already crosses the old default of
+ * 0.5, so the arm is now opt-in (`repeatRatio: 0` disables it, and that is the
+ * default). The rule itself is unchanged and still exact for the shape it was
+ * built on.
  *
  * ## Reasoning-channel repetition (discussion #9524, v0.2.0)
  *
@@ -148,6 +161,9 @@
  *  - `options.sessionId` → `ctx.agents.get(sessionId)` yields the live `Agent`.
  *  - `agent.steer(message)`, `agent.inject(message)`, and `agent.cancel(cause)`
  *    are public methods; a listener can react but not veto an in-flight step.
+ *  - `session/event` delivers `(session, event)` with `event.type`/`event.data`,
+ *    which is how an open approval prompt and an unanswered question are
+ *    observable without injecting an interaction service.
  *  - `agent.cancel` takes the **closed** `AgentCancelCause` union. Anything else
  *    (a bare string, a custom `kind`) makes the loop's `abortedCancelCause`
  *    `assertNever` throw inside the turn's `catch`, which leaves `turnEnds` null
@@ -189,6 +205,58 @@ type UserMessage = ReturnType<typeof createUserMessage>
 /** The agent's public methods the guard reacts with. */
 type GuardableAgent = Pick<Agent, 'inject' | 'steer' | 'cancel'>
 
+/**
+ * Why the session id is threaded rather than read off the agent.
+ *
+ * `Agent.sessionId` exists in dsh's current source, but not in every published
+ * line this plugin claims: the peer range starts at 0.1.2-rc.1, and the
+ * installed 0.2.0-rc.2 types carry `session`/`dispose` and no `sessionId` at
+ * all (TS2344, measured here). `options.sessionId` on the `llm/stream` request
+ * is carried by every one of those lines — the listener already refuses to run
+ * without it — so the request is the identity to key on.
+ */
+
+/** The tool `tool-ask-user` registers; a call to it with no result is an open question. */
+const ASK_USER_TOOL = 'ask_user_question'
+
+/** The session fields this guard reads off a `session/event` dispatch. */
+interface SessionFacts {
+  readonly id: string
+}
+
+/** The event fields it reads; `data` stays `unknown` until a field is validated. */
+interface SessionFactEvent {
+  readonly type: string
+  readonly data?: unknown
+}
+
+/**
+ * One session's wait on a human.
+ *
+ * `pending` holds one key per open prompt: `approval:<id>` for a permission
+ * question, `question:<callId>` for an outstanding `ask_user_question` call.
+ * A key is added and removed by the same durable event pair, so a count of zero
+ * means the human has answered.
+ */
+interface HumanWait {
+  readonly pending: Set<string>
+  /**
+   * The notice this wait held back, with the agent it was written for. The
+   * newest wins: every notice here describes the same loop, so delivering a
+   * burst of them after the answer would be noise. Carrying the agent is what
+   * lets the delivery skip a lookup — the session may be gone by then, and a
+   * `steer` aimed at a re-created agent would wake a turn that never looped.
+   */
+  held: { readonly escalate: 'warn' | 'steer'; readonly text: string; readonly agent: GuardableAgent } | undefined
+}
+
+/** Read one string field out of an event payload that arrives untyped here. */
+function eventField(data: unknown, key: string): string | undefined {
+  if (typeof data !== 'object' || data === null) return undefined
+  const value = (data as Record<string, unknown>)[key]
+  return typeof value === 'string' ? value : undefined
+}
+
 /** Plugin configuration. */
 export interface Config {
   /**
@@ -204,9 +272,12 @@ export interface Config {
   minReasoningChars?: number
   /**
    * Intra-call low-entropy ratio: coverage of one call's reasoning text by
-   * repeated fixed-length grams. Language-agnostic (handles CJK with no
-   * whitespace): a degenerate "好。执行。" loop is near 1.0; coherent exploration
-   * is low. Only consulted once `minReasoningChars` is met. Default `0.5`.
+   * repeated fixed-length grams. `0` disables the signal, which is the default
+   * since v0.4.0 (issue #4): the measure saturates with length, and because
+   * `minReasoningChars` admits only calls long enough for ordinary prose to
+   * score 0.79-0.82, no threshold separates it from a real loop — the README's
+   * "Single-call low-entropy repetition" section carries the measurements. Set
+   * it explicitly to judge single-call repetition anyway.
    */
   repeatRatio?: number
   /**
@@ -221,6 +292,27 @@ export interface Config {
    * sends a steering message, `cancel` hard-aborts the turn. Default `steer`.
    */
   escalate?: 'warn' | 'steer' | 'cancel'
+  /**
+   * Hold the reaction back while this session is waiting on a human. With an
+   * approval prompt open, or an `ask_user_question` call not yet answered, a
+   * `warn`/`steer` notice is queued and delivered as soon as the answer lands,
+   * and a `cancel` is withheld outright — interrupting a turn that is paused for
+   * a human answers nothing, and the abort can take the prompt down with it.
+   *
+   * The mid-stream break is exempt: ending one runaway call speaks to nobody,
+   * and the terminal `finish` chunk is stream grammar rather than a message.
+   * Only the correction is deferred.
+   *
+   * Both wait signals are read off `session/event`, not off an interaction
+   * service this plugin does not inject: `approval/asked`→`approval/decided` is
+   * a pair the approval service writes inside one open turn, and an
+   * `ask_user_question` `tool/call` with no `tool/result` yet is an outstanding
+   * question — exact in `tool-ask-user`'s default `legacy` mode, where the call
+   * returns only after the human answers. In `timed` mode that tool
+   * acknowledges immediately and the answer arrives later, so the guard cannot
+   * see it; the README states that boundary. Default `true`.
+   */
+  deferWhileAwaitingHuman?: boolean
   /**
    * How many times one agent may be reacted to before the guard stops
    * re-firing. A single intervention often does not break a strong loop, so the
@@ -361,6 +453,27 @@ export interface Config {
    * happened instead of silently continuing. Default `true`.
    */
   breakCorrection?: boolean
+  /**
+   * Mid-stream breaker for the **tool-call arguments** channel: the longest
+   * periodic tail, in characters, that still counts as a loop. `0` disables it.
+   * Default `64`, the span the visible-output cycle rule already uses.
+   */
+  maxRepeatedArgumentCycleChars?: number
+  /**
+   * The shortest qualifying periodic argument tail, in characters. Default `256`.
+   */
+  minRepeatedArgumentCycleChars?: number
+  /**
+   * Cumulative `argumentsDelta` characters one tool call may stream before the
+   * call is cut, naming the tool. `0` — the default — disables the budget.
+   *
+   * Off by default on purpose: the ceiling a legitimate large `write` needs is
+   * the deployment's fact, not this plugin's to guess, and the reported stream
+   * (`discussion #14925`) is described in deltas rather than bytes, so no
+   * measured number bounds it. The repetition rule above is the discriminator;
+   * this budget is for a deployment that knows its own output ceiling.
+   */
+  maxToolArgumentChars?: number
 }
 
 /** Resolved config: every field carries its validated default. */
@@ -369,9 +482,10 @@ type ResolvedConfig = Required<Config>
 export const Config: z<Config> = z.object({
   maxThinkingSteps: z.number().min(2).default(3),
   minReasoningChars: z.number().min(256).default(2048),
-  repeatRatio: z.number().min(0).max(1).default(0.5),
+  repeatRatio: z.number().min(0).max(1).default(0),
   similarityThreshold: z.number().min(0).max(1).default(0.8),
   escalate: z.union(['warn', 'steer', 'cancel']).default('steer'),
+  deferWhileAwaitingHuman: z.boolean().default(true),
   maxFires: z.number().min(1).default(4),
   cancelCause: z.string().default('thinking-loop'),
   maxRepeatedText: z.number().step(1).min(0).default(60),
@@ -384,6 +498,9 @@ export const Config: z<Config> = z.object({
   minReasoningNoveltyRatio: z.number().min(0).max(1).default(0.05),
   breakCode: z.string().default('REPETITIVE_OUTPUT'),
   breakCorrection: z.boolean().default(true),
+  maxRepeatedArgumentCycleChars: z.number().step(1).min(0).default(64),
+  minRepeatedArgumentCycleChars: z.number().step(1).min(2).default(256),
+  maxToolArgumentChars: z.number().step(1).min(0).default(0),
 })
 
 export const name = 'thinking-loop-guard'
@@ -564,10 +681,23 @@ export class LoopDetector {
    * @returns the reason it counted as stalled, or `undefined` when it was progress.
    */
   observe(step: StepObservation): StallReason | undefined {
-    // A short burst is normal and carries too little material to judge. It is
-    // neither counted nor treated as progress — it must not clear a run built
-    // from substantive steps.
-    if (step.reasoning.length < this.config.minReasoningChars) return undefined
+    // Too little reasoning to judge for repetition — but the call's output still
+    // answers whether it was progress, and that answer does not need the floor.
+    //
+    // A reasoning-only burst is neither counted nor treated as progress: its
+    // material is too thin to judge, and it must not clear a run built from
+    // substantive steps. A call that DID produce visible output is progress by
+    // the same rule the `reasoning-only` branch uses (`!hasOutput`), so it ends
+    // the run. Holding the counter across it made the count non-consecutive: a
+    // normal answer of 2,026 characters against a 2,048 floor left two stalls
+    // standing, and the next stalled call fired on a run that real work had
+    // already interrupted (issue #4, amplifier 1).
+    if (step.reasoning.length < this.config.minReasoningChars) {
+      if (!step.hasOutput) return undefined
+      this.stalled = 0
+      this.lastReason = undefined
+      return undefined
+    }
 
     const current = grams(step.reasoning)
     const repeated = this.previous !== undefined
@@ -575,11 +705,18 @@ export class LoopDetector {
       && containment(this.previous, current) >= this.config.similarityThreshold
     this.previous = current
 
+    // `repeatRatio: 0` disables this signal, the same convention
+    // `similarityThreshold` already uses. It is off by default since v0.4.0: the
+    // measure saturates with length, so at the `minReasoningChars` floor it
+    // scores ordinary prose as high as a real loop (README, "Single-call
+    // low-entropy repetition"; issue #4).
+    const lowEntropy = this.config.repeatRatio > 0
+      && repeatRatio(step.reasoning) >= this.config.repeatRatio
     const reason: StallReason | undefined = !step.hasOutput
       ? 'reasoning-only'
       : repeated
         ? 'repeated-material'
-        : repeatRatio(step.reasoning) >= this.config.repeatRatio
+        : lowEntropy
           ? 'low-entropy'
           : undefined
 
@@ -619,6 +756,98 @@ export class LoopDetector {
     this.stalled = 0
     this.previous = undefined
     this.lastReason = undefined
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tool-argument repetition breaker (discussion #14925)                       */
+/* -------------------------------------------------------------------------- */
+
+/** One tool call's argument stream, as the breaker tracks it. */
+interface ToolArgumentCall {
+  name: string | undefined
+  text: string
+  checked: number
+}
+
+/** What the breaker reports when one of its rules fires. */
+export interface ToolArgumentTrip {
+  /** Which rule fired. */
+  readonly rule: BreakRule
+  /** The block index of the offending call, so two parallel calls stay distinct. */
+  readonly index: number
+  /** The tool's name when the adapter declared one, so the diagnostic can name it. */
+  readonly name: string | undefined
+  /** That call's argument characters seen before the break. */
+  readonly chars: number
+}
+
+/**
+ * The intra-call breaker for the **tool-call arguments** channel.
+ *
+ * Discussion #14925 is why it exists. On `0.2.2-rc.5` a single `generate_image`
+ * call streamed **44,791 argument deltas over nearly 15 minutes**, ~97% of them
+ * from the same five short fragments; the arguments never formed complete JSON,
+ * the tool never ran, and the turn died on `PI_AI_ERROR` when the stream
+ * disconnected. Nothing in v0.4.2 could act on it:
+ *
+ *  - the visible-output breaker receives `text-delta` only, and the reasoning
+ *    breaker receives `reasoning-delta` only — a `tool-call-delta` was read for
+ *    one thing only, as evidence that the call produced output (`hasOutput`),
+ *    which is precisely the reading that classes a stuck call as progress;
+ *  - the per-call detector judges a call **after** it ends, and this one never
+ *    ended.
+ *
+ * The rule is the one the other channels already use — a verbatim periodic tail
+ * — applied per tool call rather than to the whole call, because one call may
+ * carry several parallel tool calls and only one of them may be stuck. Keeping
+ * the key be the block index is what makes that distinction possible.
+ *
+ * A cumulative argument budget is offered beside it (`maxToolArgumentChars`) and
+ * is off by default; the README section says why the budget cannot be the
+ * discriminator on its own.
+ */
+export class ToolArgumentBreaker {
+  private readonly calls = new Map<number, ToolArgumentCall>()
+
+  /**
+   * @param config - the resolved plugin configuration.
+   */
+  constructor(private readonly config: ResolvedConfig) {}
+
+  /**
+   * Observe one `tool-call-delta`.
+   *
+   * @param chunk - the delta, with the block index and the tool name when known.
+   * @returns the trip, exactly once per call, or `undefined` while it is healthy.
+   */
+  push(chunk: { index: number; name?: string; argumentsDelta: string }): ToolArgumentTrip | undefined {
+    // Both rules off: accumulate nothing, so an unwatched call costs no memory.
+    if (this.config.maxToolArgumentChars <= 0 && this.config.maxRepeatedArgumentCycleChars <= 0) return undefined
+    let call = this.calls.get(chunk.index)
+    if (call === undefined) {
+      call = { name: chunk.name, text: '', checked: 0 }
+      this.calls.set(chunk.index, call)
+    }
+    // The name arrives on some deltas only; the last one seen is the one reported.
+    if (chunk.name !== undefined) call.name = chunk.name
+    call.text += chunk.argumentsDelta
+    const chars = call.text.length
+    const trip = (rule: BreakRule): ToolArgumentTrip => ({ rule, index: chunk.index, name: call.name, chars })
+
+    if (this.config.maxToolArgumentChars > 0 && chars > this.config.maxToolArgumentChars) {
+      return trip('tool-argument-budget')
+    }
+    if (this.config.maxRepeatedArgumentCycleChars <= 0) return undefined
+    // Same fixed stride as the other channels: a bleed is hundreds of
+    // characters long, and 32 characters of latency costs nothing next to the
+    // cost of not firing on a stream that never ends.
+    if (chars - call.checked < CYCLE_CHECK_STRIDE) return undefined
+    call.checked = chars
+    if (trailingCycle(call.text, this.config.maxRepeatedArgumentCycleChars, this.config.minRepeatedArgumentCycleChars) === 0) {
+      return undefined
+    }
+    return trip('repeating-tool-arguments')
   }
 }
 
@@ -673,10 +902,19 @@ const CONTENT_CHAR = /[\p{L}\p{N}]/u
  * same text, and a call can be degenerate under either one alone (see
  * {@link SentenceUnitCounter} for why the shape rules cannot see density).
  */
-export type BreakRule = 'identical-chunks' | 'repeating-cycle' | 'repeating-reasoning' | 'reasoning-novelty'
+export type BreakRule =
+  | 'identical-chunks'
+  | 'repeating-cycle'
+  | 'repeating-reasoning'
+  | 'reasoning-novelty'
+  | 'repeating-tool-arguments'
+  | 'tool-argument-budget'
 
 /** The rules that watch the reasoning channel, in one place for `breakStream`. */
 const REASONING_RULES: readonly BreakRule[] = ['repeating-reasoning', 'reasoning-novelty']
+
+/** The rules that watch the tool-call arguments channel, kept together for `breakStream`. */
+const TOOL_ARGUMENT_RULES: readonly BreakRule[] = ['repeating-tool-arguments', 'tool-argument-budget']
 
 /**
  * Sentence terminators. What separates one unit from the next, kept with the
@@ -1094,7 +1332,7 @@ function reactionMessage(escalate: ResolvedConfig['escalate'], reason: StallReas
     ? 'several long reasoning-only calls with no output'
     : reason === 'repeated-material'
       ? 'several calls that restate the same reasoning without adding anything'
-      : 'a self-repeating reasoning loop'
+      : 'an unusually high share of repeated wording inside a single call'
   switch (escalate) {
     case 'warn':
       return `The agent has produced ${detail}. If this continues it will be interrupted.`
@@ -1122,16 +1360,153 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
     return detector
   }
 
-  function react(agent: GuardableAgent, reason: StallReason): void {
+  /**
+   * Per-session evidence that a human is being waited on, plus the notice held
+   * back because of it. Keyed by the agent's own session id and dropped on
+   * disposal, so a long-lived process does not keep sessions nobody is driving.
+   */
+  const humanWaits = new Map<string, HumanWait>()
+
+  function waitFor(sessionId: string): HumanWait {
+    let wait = humanWaits.get(sessionId)
+    if (wait === undefined) {
+      wait = { pending: new Set<string>(), held: undefined }
+      humanWaits.set(sessionId, wait)
+    }
+    return wait
+  }
+
+  /**
+   * Whether this reaction must not be delivered now.
+   *
+   * `false` is the ordinary answer and the caller proceeds unchanged. When a
+   * human is being waited on, a `warn`/`steer` notice is held for delivery once
+   * the answer lands, and a `cancel` is withheld: the caller returns without
+   * acting, and the loop's own turn end closes the step.
+   */
+  function holdForHuman(
+    agent: GuardableAgent,
+    sessionId: string,
+    escalate: 'warn' | 'steer' | 'cancel',
+    text: string,
+  ): boolean {
+    if (!config.deferWhileAwaitingHuman) return false
+    const wait = humanWaits.get(sessionId)
+    if (wait === undefined || wait.pending.size === 0) return false
+    if (escalate === 'cancel') {
+      ctx.logger.warn(`thinking-loop-guard: ${wait.pending.size} prompt(s) open on this session; withholding the cancel`)
+      return true
+    }
+    wait.held = { escalate, text, agent }
+    ctx.logger.debug(`thinking-loop-guard: ${wait.pending.size} prompt(s) open on this session; holding the ${escalate} notice`)
+    return true
+  }
+
+  /**
+   * Deliver what a wait held back, once nothing is pending.
+   *
+   * Nothing is delivered while any prompt is still open. The notice goes to the
+   * agent that produced it, and a listener that throws here is contained by the
+   * session's own dispatch (`invokeContainedSessionObservers`), so a disposed
+   * agent cannot turn a late answer into a failed turn.
+   */
+  function releaseIfAnswered(wait: HumanWait, sessionId: string): void {
+    if (wait.pending.size !== 0) return
+    const held = wait.held
+    if (held === undefined) return
+    wait.held = undefined
+    const notice = message(held.text, 'notice')
+    if (held.escalate === 'warn') held.agent.inject(notice)
+    else held.agent.steer(notice)
+    ctx.logger.debug(`thinking-loop-guard: released the held ${held.escalate} notice on "${sessionId}"`)
+  }
+
+  /**
+   * Fold `session/event` into the "is a human being waited on" answer.
+   *
+   * Two independent signals, both read off the durable log rather than off an
+   * interaction service this plugin does not inject:
+   *
+   *  - `approval/asked` → `approval/decided`, a pair the approval service writes
+   *    inside one open turn (`packages/interaction/user-approval/src/index.ts`
+   *    throws rather than write the pair outside one);
+   *  - an `ask_user_question` `tool/call` whose `tool/result` has not landed.
+   *    The result carries its identity inside the tool-result message
+   *    (`packages/core/agent-loop/src/tool-calls.ts` → `createToolResultMessage`),
+   *    not on the event itself.
+   */
+  function observeAwaitingHuman(session: SessionFacts, event: SessionFactEvent): void {
+    if (!config.deferWhileAwaitingHuman) return
+    const wait = waitFor(session.id)
+    switch (event.type) {
+      case 'approval/asked': {
+        const id = eventField(event.data, 'id')
+        if (id !== undefined) wait.pending.add(`approval:${id}`)
+        return
+      }
+      case 'approval/decided': {
+        const id = eventField(event.data, 'id')
+        if (id === undefined) return
+        wait.pending.delete(`approval:${id}`)
+        releaseIfAnswered(wait, session.id)
+        return
+      }
+      case 'tool/call': {
+        if (eventField(event.data, 'name') !== ASK_USER_TOOL) return
+        const callId = eventField(event.data, 'callId')
+        if (callId !== undefined) wait.pending.add(`question:${callId}`)
+        return
+      }
+      case 'tool/result': {
+        if (typeof event.data !== 'object' || event.data === null) return
+        const callId = eventField((event.data as Record<string, unknown>).message, 'callId')
+        if (callId === undefined) return
+        wait.pending.delete(`question:${callId}`)
+        releaseIfAnswered(wait, session.id)
+        return
+      }
+      case 'turn/end': {
+        // The approval pair is turn-enclosed, so a turn boundary voids a prompt
+        // that never got its `approval/decided` — a cancelled step, a crashed
+        // interaction, a human who closed the window. Without this sweep one
+        // abandoned prompt would mute the guard for the rest of the session.
+        wait.pending.clear()
+        releaseIfAnswered(wait, session.id)
+        return
+      }
+      default:
+        return
+    }
+  }
+
+  // `session/event` is declared by `@deepseek-ai/dsh-session`, which this plugin
+  // deliberately does not depend on: adding it would put every published dsh
+  // line back through the peer probe for one listener that binds by NAME at
+  // runtime. The shape is narrowed above and every field re-validated, so a line
+  // that never emits these events simply never defers.
+  const sessionFeed = ctx as unknown as {
+    on(
+      name: 'session/event' | 'session/disposed',
+      listener: (session: SessionFacts, event: SessionFactEvent) => void,
+    ): () => void
+  }
+  sessionFeed.on('session/event', observeAwaitingHuman)
+  sessionFeed.on('session/disposed', (session) => { humanWaits.delete(session.id) })
+
+  function react(agent: GuardableAgent, reason: StallReason, sessionId: string): void {
     switch (config.escalate) {
-      case 'warn':
-        agent.inject(message(reactionMessage('warn', reason), 'notice'))
+      case 'warn': {
+        const text = reactionMessage('warn', reason)
+        if (!holdForHuman(agent, sessionId, 'warn', text)) agent.inject(message(text, 'notice'))
         return
-      case 'steer':
-        agent.steer(message(reactionMessage('steer', reason), 'notice'))
+      }
+      case 'steer': {
+        const text = reactionMessage('steer', reason)
+        if (!holdForHuman(agent, sessionId, 'steer', text)) agent.steer(message(text, 'notice'))
         return
+      }
       case 'cancel':
-        agent.cancel(cancelCauseFor(config))
+        if (!holdForHuman(agent, sessionId, 'cancel', '')) agent.cancel(cancelCauseFor(config))
         return
     }
   }
@@ -1165,17 +1540,39 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
    * @param rule - which of the three rules fired.
    * @returns the terminal chunk to yield as the call's last.
    */
-  function breakStream(agent: GuardableAgent, chars: number, rule: BreakRule): StreamChunk {
-    const channel = REASONING_RULES.includes(rule) ? 'reasoning' : 'visible output'
-    const detail = `the model repeated the same ${channel} for ${chars} characters in one call`
-    ctx.logger.warn(`thinking-loop-guard: breaking a repetitive stream (${chars} chars, one call, rule: ${rule})`)
+  function breakStream(
+    agent: GuardableAgent,
+    sessionId: string,
+    chars: number,
+    rule: BreakRule,
+    toolName?: string,
+  ): StreamChunk {
+    const toolArguments = TOOL_ARGUMENT_RULES.includes(rule)
+    const channel = REASONING_RULES.includes(rule)
+      ? 'reasoning'
+      : toolArguments ? 'tool-call arguments' : 'visible output'
+    const named = toolName === undefined || toolName === '' ? '' : ` for tool "${toolName}"`
+    const detail = rule === 'tool-argument-budget'
+      ? `the arguments${named} ran past the configured ${config.maxToolArgumentChars}-character limit in one call`
+      : `the model repeated the same ${channel} for ${chars} characters in one call${named}`
+    ctx.logger.warn(`thinking-loop-guard: breaking a repetitive stream (${chars} chars, one call, rule: ${rule}${named})`)
     if (config.breakCorrection) {
-      agent.steer(message(
-        `Your ${channel} had repeated itself for ${chars} characters without progressing, so the response was `
-        + 'cut off mid-stream. Do not resume the repetition: state the conclusion once, briefly, and then '
-        + 'either call a tool or finish the answer.',
-        'notice',
-      ))
+      const correction = rule === 'tool-argument-budget'
+        ? `Your arguments${named} ran past the configured ${config.maxToolArgumentChars}-character limit in one `
+          + 'call, so the response was cut off mid-stream and that tool call was not executed. Split the work '
+          + 'into smaller calls, or send fewer arguments.'
+        : toolArguments
+          ? `Your arguments${named} had repeated themselves for ${chars} characters without progressing, so the `
+            + 'response was cut off mid-stream and that tool call was not executed. Do not resend it: emit the '
+            + 'arguments once, in one call, or explain what is blocking you.'
+          : `Your ${channel} had repeated itself for ${chars} characters without progressing, so the response was `
+            + 'cut off mid-stream. Do not resume the repetition: state the conclusion once, briefly, and then '
+            + 'either call a tool or finish the answer.'
+      // The break itself always proceeds — it ends one runaway call, and the
+      // terminal `finish` below is stream grammar rather than a message to the
+      // model. Only the correction is deferred, because a human is being waited
+      // on and a notice delivered into that wait preempts the prompt.
+      if (!holdForHuman(agent, sessionId, 'steer', correction)) agent.steer(message(correction, 'notice'))
     }
     const failure: LlmFailure = { message: `Repetitive output aborted: ${detail}.`, code: config.breakCode }
     return { type: 'finish', reason: { kind: 'error', failure } }
@@ -1189,6 +1586,9 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
     // non-agent streaming (tool streams, assistant replay, etc.).
     if (!isAgentLoopRequest(options)) return next()
     if (options.sessionId === undefined) return next()
+    // Captured, not re-read: the id is read inside the generator below, where
+    // the narrowing above no longer applies.
+    const sessionId: string = options.sessionId
     const agent = ctx.agents.get(options.sessionId)
     if (agent === undefined) return next()
     const detector = detectorFor(agent)
@@ -1198,6 +1598,7 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
       let hasOutput = false
       const textBreaker = new TextRepetitionDetector(config)
       const reasoningBreaker = new ReasoningRepetitionDetector(config)
+      const toolBreaker = new ToolArgumentBreaker(config)
       for await (const chunk of next()) {
         if (chunk.type === 'reasoning-delta') reasoning += chunk.text
         else if (chunk.type === 'text-delta' || chunk.type === 'tool-call-delta') hasOutput = true
@@ -1210,12 +1611,23 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
         // finish, and its breaker already reacted.
         if (chunk.type === 'text-delta' && textBreaker.push(chunk.text)) {
           // `return` here ends the generator — this is not the C# `yield break`.
-          yield breakStream(agent, textBreaker.emittedChars, textBreaker.trippedBy ?? 'identical-chunks')
+          yield breakStream(agent, sessionId, textBreaker.emittedChars, textBreaker.trippedBy ?? 'identical-chunks')
           return
         }
         if (chunk.type === 'reasoning-delta' && reasoningBreaker.push(chunk.text)) {
-          yield breakStream(agent, reasoningBreaker.emittedChars, reasoningBreaker.trippedBy ?? 'repeating-reasoning')
+          yield breakStream(agent, sessionId, reasoningBreaker.emittedChars, reasoningBreaker.trippedBy ?? 'repeating-reasoning')
           return
+        }
+        // Tool arguments get the same treatment (discussion #14925). The cut is
+        // safe for dispatch: the loop reads `blocks()` only when the finish is
+        // not an error (`agent-loop/src/agent.ts`), so a truncated call is
+        // recorded as a failed attempt and never executed.
+        if (chunk.type === 'tool-call-delta') {
+          const trip = toolBreaker.push(chunk)
+          if (trip !== undefined) {
+            yield breakStream(agent, sessionId, trip.chars, trip.rule, trip.name)
+            return
+          }
         }
       }
       // Judge the call only once its stream has ended: a call that turns out to
@@ -1223,7 +1635,7 @@ export function apply(ctx: Context, config: ResolvedConfig): void {
       const reason = detector.observe({ hasOutput, reasoning })
       if (reason !== undefined) ctx.logger.debug(`thinking-loop-guard: stalled call (${reason})`)
       const fire = detector.takeFire()
-      if (fire !== undefined) react(agent, fire)
+      if (fire !== undefined) react(agent, fire, sessionId)
     })()
   })
 }
